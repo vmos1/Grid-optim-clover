@@ -62,8 +62,8 @@ beside the worktree.
 |---|---|
 | workspace root (CFS, not a repo) | `/global/cfs/cdirs/m4599/Users/vayyar/grid_txqcd` |
 | code repo, this fork | `Grid-optim-clover/` in the root (CFS; named Grid-aux-fields until 2026-12-10) |
-| regenerable builds | `builds/` → `$PSCRATCH/grid_txqcd/builds`: `grid/build-gpu/` (Grid configure + library + his tests, and `production/` for every program binary), `eigen-3.4.0/`, `downloads/` |
-| durable installs | `installs/grid-optim-clover-gpu/` (CFS): Grid install prefix (`INSTALL_PREFIX` default); `bin/` holds the executables jobs run. Builds of `v4-txqcd` and earlier installed to `installs/grid-aux-fields-gpu/` |
+| regenerable builds | `builds/` → `$PSCRATCH/grid_txqcd/builds`: `grid/build-gpu/` (Grid configure + library + his tests, and `production/` for every program binary), `eigen-3.4.0/`, `downloads/`. `grid/build-gpu/` was last configured before the rename (source `Grid-aux-fields/`, prefix `installs/grid-aux-fields-gpu/`): run `workflow/build_grid_fork.sh configure` before building in it again |
+| durable installs | `installs/grid-optim-clover-gpu/` (CFS): Grid install prefix (`INSTALL_PREFIX` default); `bin/` holds the executables jobs run. Builds of `v4-txqcd` and earlier installed to `installs/grid-aux-fields-gpu/`; the `v4-txqcd` generator is also kept in `installs/v4-txqcd-ref/bin/` |
 | run output, reference results, logs | `runs/`, `reference/`, `logs/`, `slurm_logs/` in the root, never inside a git tree |
 | layout exception | `$PSCRATCH/grid_txqcd/ref-dtxqcd-v2`: the collaborator's branch as committed plus 7 local fixes, in-tree build `build-gpu/`, frozen, uses `$PSCRATCH/grid_txqcd/eigen-3.4.0` and `ref-install` |
 | checkpoints | `$PSCRATCH/grid_txqcd/ckpt` (48³, 7 GB each) |
