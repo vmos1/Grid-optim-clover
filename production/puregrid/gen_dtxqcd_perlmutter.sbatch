@@ -8,7 +8,8 @@
 #SBATCH --output=gen_dtxqcd_%j.out
 #
 # gen_dtxqcd_cfgs (DTXQCD aux-field HMC, pure Grid) on one Perlmutter GPU node, with every
-# setting the v3-txqcd timings were measured with. Self-contained: every environment
+# setting the v3-txqcd timings were measured with, plus three force-path switches (see
+# "Speed" below). Self-contained: every environment
 # variable, Grid flag and srun option of the run is in this file. Instructions: README.md
 # in this directory.
 #
@@ -71,9 +72,16 @@ export DTXQCD_MP_CG_CLEANUP=${DTXQCD_MP_CG_CLEANUP:-0}
 export DTXQCD_RATFORCE_GPU=${DTXQCD_RATFORCE_GPU:-1}
 
 # ---- Speed: the settings that live outside the code. The code's own speed-ups are on by
-#      default; these two must be set here (both bit-identical).
+#      default; the ones below must be set here. These first two are bit-identical.
 export DTXQCD_LAZY_SMEAR=${DTXQCD_LAZY_SMEAR:-1}            # smear only after the links change: 640 -> 20 per trajectory
 export GRID_ALLOC_NCACHE_LARGE=${GRID_ALLOC_NCACHE_LARGE:-64} # Grid's device-allocation cache (Grid default 8): -36% per trajectory
+# Three switches of the Wilson/clover force path, off in the code, on here. DEVICE_CB is
+# bit-identical. FUSED_OUTER and BATCH_SMEAR do the same arithmetic in another order, so
+# results change at rounding level (H relative ~1e-13). Set all three to 0 for the
+# bit-identical path.
+export HASEN_GRID_DEVICE_CB=${HASEN_GRID_DEVICE_CB:-1}      # even/odd split of links and forces on the GPU, not via the host
+export HASEN_GRID_FUSED_OUTER=${HASEN_GRID_FUSED_OUTER:-1}  # spin-traced outer product of the fermion force in one kernel
+export HASEN_GRID_BATCH_SMEAR=${HASEN_GRID_BATCH_SMEAR:-1}  # sum the smeared actions' forces, then one smearing pullback; the per-action force log and h5 numbers are then pre-pullback
 
 # ---- Communication: grid_qcd's production flag set. Cray MPICH, GPU-aware.
 export MPICH_GPU_SUPPORT_ENABLED=1 MPICH_GPU_IPC_ENABLED=1 MPICH_RDMA_ENABLED_CUDA=1
@@ -91,6 +99,7 @@ chmod +x "$sel"
 echo "BIN=$BIN"
 echo "RUN_DIR=$RUN_DIR  IMPORT_CFG=${IMPORT_CFG:-<resume or weak field>}  TRAJ=$TRAJ  NO_METROP=$NO_METROP"
 echo "GRID_ARGS=${GRID_ARGS[*]}"
+echo "HASEN_GRID_DEVICE_CB=$HASEN_GRID_DEVICE_CB  HASEN_GRID_FUSED_OUTER=$HASEN_GRID_FUSED_OUTER  HASEN_GRID_BATCH_SMEAR=$HASEN_GRID_BATCH_SMEAR"
 srun -N 1 -n 4 --ntasks-per-node=4 --gpus-per-task=1 --cpus-per-task=32 \
      --cpu-bind=cores --gpu-bind=none --export=ALL --chdir="$RUN_DIR" \
      "$sel" "$BIN" "${GRID_ARGS[@]}"

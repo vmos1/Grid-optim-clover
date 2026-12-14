@@ -16,14 +16,22 @@ rational approximation as `dtxqcd-v2`'s launcher defaults. The light hopping for
 
 ## How to get the speed
 
-Most speed-ups are in the code and on by default. Three things are set at run time, and the
+Most speed-ups are in the code and on by default. The rest are set at run time, and the
 batch script here sets all of them:
 
 | setting | value | effect |
 |---|---|---|
 | `GRID_ALLOC_NCACHE_LARGE` | 64 (Grid default 8) | Grid's device-allocation cache; −36% per trajectory |
 | `DTXQCD_LAZY_SMEAR` | 1 (code default 0) | smear only after the links change; −40 s per trajectory |
+| `HASEN_GRID_DEVICE_CB` | 1 (code default 0) | even/odd split of links and forces on the GPU; −2.7% per trajectory; bit-identical |
+| `HASEN_GRID_FUSED_OUTER` | 1 (code default 0) | fermion-force outer product in one kernel; −3.6% more; results change at rounding level |
+| `HASEN_GRID_BATCH_SMEAR` | 1 (code default 0) | one smearing pullback per force update; −2.5% more; rounding level; per-action force numbers in the log and `hmc_diagnostics` h5 become pre-pullback |
 | Grid flags | `--shm 2048 --shm-mpi 0 --comms-overlap --accelerator-threads 8` | grid_qcd's production comms set (with the Cray MPICH variables in the script) |
+
+The three `HASEN_GRID_` switches were timed at 16³×48, Nf=2+1, on one node (4 × A100 80 GB):
+277.2 → 253.0 s per trajectory together [perlmutter]. With `FUSED_OUTER`, `BATCH_SMEAR` or
+both on, H differs from the switches-off run by at most 2.3e-13 relative (dH by at most
+5.1e-6), with the same plaquette and accept/reject. Set all three to 0 for results bit-identical to `v4-txqcd`.
 
 `dtxqcd-v2`'s own launcher, `production/run_dtxqcd_gencfgs.sh`, sets none of these: it uses
 `--shm-mpi 1` and Grid's default cache. Run with `gen_dtxqcd_perlmutter.sbatch` instead, or
@@ -165,5 +173,7 @@ Timers, print only: `DTXQCD_CG_TIMING=1`, `DTXQCD_FORCE_TIMING=1`, `DTXQCD_EO_TI
   `gen_dtxqcd_cfgs built from <tag>-<n>-g<hash>[-dirty]` at start-up (the commit it was
   compiled from), and Grid's own "Current Grid git commit hash" line records libGrid's build
   commit. Builds of `v4-txqcd` itself print "undefined" there; note the commit yourself.
-- Work continues on branch `pure-txqcd`. Every new speed-up follows the same rule
-  (a switch, on by default, bit-identical), so `git pull` does not change results.
+- Work continues on branch `pure-txqcd`. Every new speed-up is a switch. The code's own
+  `DTXQCD_` switches are on by default and bit-identical. Two of the batch script's
+  switches, `HASEN_GRID_FUSED_OUTER` and `HASEN_GRID_BATCH_SMEAR`, change results at
+  rounding level (above); with both set to 0, `git pull` does not change results.
