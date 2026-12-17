@@ -51,8 +51,11 @@ fi
 # cuSOLVER's blocked LU (Grid/algorithms/blas/BatchedInverse.h, inverseLU); the driver reaches
 # it through src/grid_mg/grid_mg_hierarchy.h. configure.ac puts -lcusolver in a CUDA library's
 # grid-config --libs; it is added here as well so that a library tree configured without it
-# links too (a repeated -l is harmless).
-LIBS="$LIBS -lcusolver"
+# links too (a repeated -l is harmless). A CPU library (no GRID_CUDA in its Config.h, e.g.
+# lq3) falls back to Eigen's LU (BatchedInverse.h) and links without.
+if grep -q '^#define GRID_CUDA 1' "$BUILD/Grid/Config.h"; then
+  LIBS="$LIBS -lcusolver"
+fi
 
 SHA=$(git -C "$TREE" rev-parse --short HEAD)
 DIRTY=$(git -C "$TREE" status --porcelain --untracked-files=no | wc -l)
