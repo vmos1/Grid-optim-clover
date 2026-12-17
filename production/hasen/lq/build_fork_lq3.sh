@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build this repository's Grid and HMC driver for lq3 (EPYC 9355, Zen 5, AVX-512) into a release
 #   <WS>/installs/dev/fork-<sha8>_cpu/{bin/, PROVENANCE.txt}
-# where <sha8> is GRID_REF's commit (default tag v5.3-pure-hmc). The release name says
+# where <sha8> is GRID_REF's commit (default 99bebeb4, see GRID_REF below). The release name says
 # which Grid and driver it holds, so the tree's Grid/, driver sources and configure.ac must
 # equal GRID_REF's; lq's own files (machines/lq.sh, production/hasen/lq/, workflow/) may differ.
 #
@@ -31,7 +31,10 @@ export MACHINE_ENV=${MACHINE_ENV:-${REPO}/machines/lq.sh}
 export LQ_TARGET=cpu
 source "${REPO}/workflow/paths.sh"          # TREE (= REPO) and defaults
 
-GRID_REF=${GRID_REF:-v5.3-pure-hmc}
+# 99bebeb4 = v5.3-pure-hmc + the one-line CPU compile fix in MultiRHSBlockCGLinalg.h (BLAS
+# constants in the field's scalar type; same values on GPU). v5.3-pure-hmc alone does not
+# compile on CPU (job 1398080).
+GRID_REF=${GRID_REF:-99bebeb4}
 GRID_SHA=$(git -C "${TREE}" rev-parse --short=8 "${GRID_REF}^{commit}")
 RELEASE=fork-${GRID_SHA}_cpu
 export BUILD=${WS}/builds/grid-${RELEASE}
