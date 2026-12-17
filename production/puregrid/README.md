@@ -5,14 +5,27 @@ removed, and faster. Same physics: the same action, integrator, step sizes, tole
 rational approximation as `dtxqcd-v2`'s launcher defaults. The light hopping force that
 `dtxqcd-v2` gives to QUDA (`DTXQCD_QUDA_HYBRID=1`) is computed in Grid.
 
-- **Speed (tag `v4-txqcd`):** one 16³×48 trajectory on one Perlmutter node (4 × A100
-  80 GB) takes **142 s**, against 679 s for `dtxqcd-v2`'s code without QUDA (Grid's
-  `Total time for trajectory`, first trajectory, started from the same configuration).
-  `v3-txqcd` took 195 s.
-- **Checked:** every speed-up gave bit-identical results (an 8³×16 smoke against
+- **Version:** tag `v5.1-txqcd`. It is `v5-txqcd` with this README corrected; the code is
+  the same. v5 runs on version 5.3 of our pure-Grid HMC code (a newer upstream Grid plus our
+  solver and memory-allocation work).
+- **Speed:** one 16³×48 trajectory on one Perlmutter node (4 × A100 80 GB), Grid's
+  `Total time for trajectory`, started from the same configuration (below):
+
+  | code | Nf=2, first trajectory | Nf=2+1, mean of 3 |
+  |---|---:|---:|
+  | `dtxqcd-v2` without QUDA | 679 s | |
+  | `v3-txqcd` | 195 s | |
+  | `v4-txqcd` | 142 s | 295 s |
+  | v5, the three `HASEN_GRID_` switches off | 136 s | 277 s |
+  | v5, the batch script's settings (all three on) | not timed | **253 s** |
+
+  The Nf=2+1 column is one job, all arms on the same node.
+- **Checked:** every speed-up up to v4 gave bit-identical results (an 8³×16 smoke against
   `dtxqcd-v2` built without QUDA, and all physics lines of a 16³×48 trajectory against the
   previous step). The one exception is `--comms-overlap`, which changes summation order:
-  ΔH 0.0189107 → 0.0189127.
+  ΔH 0.0189107 → 0.0189127. v5 with the three `HASEN_GRID_` switches off is bit-identical to
+  v4 (8³×16 and 16³×48 at Nf=2 and Nf=2+1, and the 42 tests of `dtxqcd-v2`). Two of the
+  switches change results at rounding level (next section).
 
 ## How to get the speed
 
@@ -48,7 +61,7 @@ empty directory:
 mkdir dtxqcd && cd dtxqcd
 git clone https://github.com/vmos1/Grid-optim-clover.git
 cd Grid-optim-clover
-git checkout v4-txqcd
+git checkout v5.1-txqcd
 export CLIME_ROOT=<your c-lime install>   # needed to read .lime configurations
 bash workflow/build_grid_fork.sh prepare  # login node: Eigen, bootstrap
 bash workflow/build_grid_fork.sh configure
@@ -67,9 +80,11 @@ The environment (modules, CUDA 12.9, cray-mpich 9.0.1, HDF5, MPFR) comes from
 ### Check that you get the speed
 
 From the repository root, start one trajectory from Chroma configuration 11100 of
-`cl3_16_48_b6p1_m0p2450` (the 16³×48 b6.1 point `dtxqcd-v2`'s launcher is matched to):
+`cl3_16_48_b6p1_m0p2450` (the 16³×48 b6.1 point `dtxqcd-v2`'s launcher is matched to), with
+the three `HASEN_GRID_` switches off so that the result can be compared digit for digit:
 
 ```bash
+HASEN_GRID_DEVICE_CB=0 HASEN_GRID_FUSED_OUTER=0 HASEN_GRID_BATCH_SMEAR=0 \
 IMPORT_CFG=<path>/cl3_16_48_b6p1_m0p2450_a_cfg_11100.lime \
   sbatch --account=<project>_g production/puregrid/gen_dtxqcd_perlmutter.sbatch
 ```
@@ -78,16 +93,20 @@ IMPORT_CFG=<path>/cl3_16_48_b6p1_m0p2450_a_cfg_11100.lime \
 
 ```
 Total H after trajectory  = 38595020.0151707  dH = 0.0189127326011658
-Total time for trajectory (s): 142.4   (about 142; ours)
+Total time for trajectory (s): 136.0   (about 136; ours, v5)
 ```
 
-The same ΔH to all digits means the same code and physics. The time varies by about 10%
-from node to node.
+The same ΔH to all digits means the same code and physics (`v4-txqcd` gives the same line in
+about 142 s). The time varies by about 10% from node to node. With the switches on (the
+script's settings) the run is faster and the last digits of ΔH change; that case has not
+been run at Nf=2.
 
 ### Production
 
-Set `NO_METROP=0`, a fixed `RUN_DIR` and a target `TRAJ`, and raise `--time` (~142 s per
-trajectory at 16³×48). Checkpoints are written every `N_SKIP` trajectories (default 10)
+Set `NO_METROP=0`, a fixed `RUN_DIR` and a target `TRAJ`, and raise `--time` (at 16³×48 on
+one node: ~253 s per Nf=2+1 trajectory; 122–136 s per Nf=2 trajectory, timed with the switches off). The script's default is
+Nf=2 (`ADD_STRANGE=0`, as in `dtxqcd-v2`'s launcher); set `ADD_STRANGE=1` for Nf=2+1 (strange
+mass `MASS_STRANGE`, default −0.245). Checkpoints are written every `N_SKIP` trajectories (default 10)
 under `RUN_DIR/cfgs/`. Resubmitting with the same `RUN_DIR` and a larger `TRAJ` continues
 from the latest checkpoint. Every physics variable of `dtxqcd-v2`'s launcher can be
 overridden the same way; the script lists them all.
@@ -149,7 +168,9 @@ Our result (Perlmutter, 1 node, 4 × A100 80 GB, `v4-txqcd`, job 60858175, 11 mi
 | 5 | 122.9 | −1.0247 | 0.506024 | 344.8 |
 | **warm mean (2–5)** | **127.1** | | | |
 
-All accepted (trajectory 1 without the test, `NO_METROP=1`).
+All accepted (trajectory 1 without the test, `NO_METROP=1`). v5 with the three `HASEN_GRID_`
+switches off gives the same ΔH, plaquettes and iterations, in 136.0, 125.9, 123.2, 121.0 and
+118.1 s (warm mean 122.1 s).
 
 ## Switches
 
