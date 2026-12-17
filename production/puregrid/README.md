@@ -19,7 +19,8 @@ rational approximation as `dtxqcd-v2`'s launcher defaults. The light hopping for
   | v5, the three `HASEN_GRID_` switches off | 136 s | 277 s |
   | v5, the batch script's settings (all three on) | not timed | **253 s** |
 
-  The Nf=2+1 column is one job, all arms on the same node.
+  The Nf=2 column comes from separate jobs (times vary by about 10% between nodes); the
+  Nf=2+1 column is one job, all arms on the same node.
 - **Checked:** every speed-up up to v4 gave bit-identical results (an 8³×16 smoke against
   `dtxqcd-v2` built without QUDA, and all physics lines of a 16³×48 trajectory against the
   previous step). The one exception is `--comms-overlap`, which changes summation order:
@@ -104,10 +105,10 @@ been run at Nf=2.
 ### Production
 
 Set `NO_METROP=0`, a fixed `RUN_DIR` and a target `TRAJ`, and raise `--time` (at 16³×48 on
-one node: ~253 s per Nf=2+1 trajectory; 122–136 s per Nf=2 trajectory, timed with the switches off). The script's default is
-Nf=2 (`ADD_STRANGE=0`, as in `dtxqcd-v2`'s launcher); set `ADD_STRANGE=1` for Nf=2+1 (strange
-mass `MASS_STRANGE`, default −0.245). Checkpoints are written every `N_SKIP` trajectories (default 10)
-under `RUN_DIR/cfgs/`. Resubmitting with the same `RUN_DIR` and a larger `TRAJ` continues
+one node: ~253 s per Nf=2+1 trajectory; 122–136 s per Nf=2 trajectory, timed with the
+switches off). The script's default is Nf=2 (`ADD_STRANGE=0`, as in `dtxqcd-v2`'s launcher);
+set `ADD_STRANGE=1` for Nf=2+1 (strange mass `MASS_STRANGE`, default −0.245). Checkpoints are
+written every `N_SKIP` trajectories (default 10) under `RUN_DIR/cfgs/`. Resubmitting with the same `RUN_DIR` and a larger `TRAJ` continues
 from the latest checkpoint. Every physics variable of `dtxqcd-v2`'s launcher can be
 overridden the same way; the script lists them all.
 
@@ -170,7 +171,7 @@ Our result (Perlmutter, 1 node, 4 × A100 80 GB, `v4-txqcd`, job 60858175, 11 mi
 
 All accepted (trajectory 1 without the test, `NO_METROP=1`). v5 with the three `HASEN_GRID_`
 switches off gives the same ΔH, plaquettes and iterations, in 136.0, 125.9, 123.2, 121.0 and
-118.1 s (warm mean 122.1 s).
+118.1 s (warm mean 122.0 s).
 
 ## Switches
 
