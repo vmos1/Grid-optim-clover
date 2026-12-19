@@ -69,6 +69,10 @@
 //   N_TRAJ         Number of trajectories (default 5)
 //   MDSTEPS        MD steps per trajectory (default 20)
 //   IMPORT_CFG     Path to starting gauge config (NERSC or Chroma LIME)
+//   GAUGE_START    Start field when neither IMPORT_CFG nor CKPT_RESUME_TRAJ is set:
+//                  cold (default; unit links), tepid (links within ~0.005 of unity) or hot
+//                  (random links). Tepid and hot draw from the parallel RNG, so they follow
+//                  HMC_SEED_OFFSET. Any other value stops the run.
 //   MASS_LIGHT     Light quark mass (default -0.2450, params.h)
 //   MASS_STRANGE   Strange quark mass (default -0.2450, params.h)
 //   CSW            Clover coefficient (default 1.24930970916466, params.h)
@@ -380,14 +384,31 @@ int main(int argc, char **argv) {
   }
 
   // -- Gauge field -----------------------------------------------------------
+  // GAUGE_START is checked before anything is read, so a bad value stops the run at once even
+  // when a checkpoint or IMPORT_CFG supplies the field (and the setting is then ignored).
+  const char *gs_env = std::getenv("GAUGE_START");
+  const std::string gauge_start = (gs_env && *gs_env) ? gs_env : "cold";
+  if (gauge_start != "cold" && gauge_start != "tepid" && gauge_start != "hot") {
+    std::cout << GridLogMessage << "FATAL: GAUGE_START=" << gauge_start
+              << " (expected cold, tepid or hot)." << std::endl;
+    Grid_finalize();
+    return 1;
+  }
+  const bool gauge_start_set = (gs_env && *gs_env);
   LatticeGaugeField Umu(&Grid_);
   if (ckpt_resume >= 0) {
+    if (gauge_start_set)
+      std::cout << GridLogMessage << "GAUGE_START=" << gauge_start
+                << " ignored: the field comes from the checkpoint." << std::endl;
     std::cout << GridLogMessage << "[Ckpt] CKPT_RESUME_TRAJ=" << ckpt_resume
               << " -- restoring gauge + RNG state (IMPORT_CFG ignored)" << std::endl;
     Ckpt->CheckpointRestore(ckpt_resume, Umu, sRNG, pRNG);
     ckpt_start = ckpt_resume;
   } else if (const char *ic = std::getenv("IMPORT_CFG"); ic && *ic) {
     std::cout << GridLogMessage << "IMPORT_CFG=" << ic << std::endl;
+    if (gauge_start_set)
+      std::cout << GridLogMessage << "GAUGE_START=" << gauge_start
+                << " ignored: the field comes from IMPORT_CFG." << std::endl;
     FILE *fp = std::fopen(ic, "rb"); char magic[16] = {0};
     if (fp) { std::fread(magic, 1, sizeof(magic), fp); std::fclose(fp); }
     FieldMetaData header;
@@ -397,6 +418,12 @@ int main(int argc, char **argv) {
       IldgReader IR; IR.open(std::string(ic));
       IR.readConfiguration(Umu, header); IR.close();
     }
+  } else if (gauge_start == "tepid") {
+    std::cout << GridLogMessage << "No IMPORT_CFG -- tepid start." << std::endl;
+    SU<Nc>::TepidConfiguration(pRNG, Umu);
+  } else if (gauge_start == "hot") {
+    std::cout << GridLogMessage << "No IMPORT_CFG -- hot start." << std::endl;
+    SU<Nc>::HotConfiguration(pRNG, Umu);
   } else {
     std::cout << GridLogMessage << "No IMPORT_CFG -- cold start." << std::endl;
     SU<Nc>::ColdConfiguration(pRNG, Umu);
