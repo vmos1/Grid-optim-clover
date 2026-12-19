@@ -1,0 +1,399 @@
+/*************************************************************************************
+
+    Grid physics library, www.github.com/paboyle/Grid
+
+    Source file: ./lib/algorithms/iterative/ConjugateGradientMultiShiftSingleShifts.h
+
+    Copyright (C) 2026
+
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation; either version 2 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License along
+    with this program; if not, write to the Free Software Foundation, Inc.,
+    51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+    See the full license in the file "LICENSE" in the top level distribution directory
+*************************************************************************************/
+/*  END LEGAL */
+#ifndef GRID_CONJUGATE_GRADIENT_MULTI_SHIFT_SINGLE_SHIFTS_H
+#define GRID_CONJUGATE_GRADIENT_MULTI_SHIFT_SINGLE_SHIFTS_H
+
+NAMESPACE_BEGIN(Grid);
+
+// A variant of ConjugateGradientMultiShiftMixedPrec (same interface, same recurrences, the matrix
+// multiplication in single precision) in which the search directions and the solution increments
+// of all shifts are single-precision fields as well: half the memory traffic of the per-shift
+// updates, and no precision change around the matrix.
+//
+// Every ReliableUpdateFreq iterations the increments are added to the double-precision solutions
+// and zeroed, which limits the rounding of the accumulation to that of one interval's increments,
+// and the residual of the lowest shift is replaced by its true residual from the double-precision
+// operator. Only the lowest shift can be corrected that way: the rounding of the single-precision
+// matrix and directions enters each shifted system differently, so the true residuals of the
+// shifted systems stop following their iterated ones at a level set by that rounding.
+//
+// After the loop, for each shift, the true residual is computed in double precision; while it is
+// above the tolerance a single-precision CG on (A + shift) e = r reduces it to below the target
+// and e is added to the solution (defect correction), then the true residual is computed again.
+// After MaxRefinePasses such corrections a double-precision CG finishes the shift. A shift is
+// returned only at a double-precision true residual at or below its tolerance; otherwise the
+// solver asserts. A loop that reaches MaxIterationsMshift hands what it has to this step.
+
+template<class FieldD, class FieldF,
+	 typename std::enable_if< getPrecision<FieldD>::value == 2, int>::type = 0,
+	 typename std::enable_if< getPrecision<FieldF>::value == 1, int>::type = 0>
+class ConjugateGradientMultiShiftSingleShifts : public OperatorMultiFunction<FieldD>,
+						public OperatorFunction<FieldD>
+{
+public:
+
+  using OperatorFunction<FieldD>::operator();
+
+  Integer MaxIterationsMshift;  // of the multishift loop
+  Integer MaxIterations;        // of one CG of the refinement
+  int     MaxRefinePasses;      // single-precision corrections per shift before the double-precision CG
+  Integer IterationsToComplete; // Number of iterations the multishift loop took. Filled in upon completion
+  Integer RefineIterations;     // single-precision CG iterations of the refinement, all shifts
+  int     ShiftsRefined;        // shifts that needed a correction
+  std::vector<int> IterationsToCompleteShift;  // Iterations for this shift
+  std::vector<RealD> LoopResidualShift;        // true residual of this shift after the loop
+  std::vector<RealD> TrueResidualShift;        // true residual of this shift as returned
+  MultiShiftFunction shifts;
+
+  int ReliableUpdateFreq; //number of iterations between reliable updates
+
+  GridBase* SinglePrecGrid; //Grid for single-precision fields
+  LinearOperatorBase<FieldF> &Linop_f; //single precision
+
+  ConjugateGradientMultiShiftSingleShifts(Integer maxit, const MultiShiftFunction &_shifts,
+					  GridBase* _SinglePrecGrid, LinearOperatorBase<FieldF> &_Linop_f,
+					  int _ReliableUpdateFreq) :
+    MaxIterationsMshift(maxit), MaxIterations(20000), MaxRefinePasses(8),
+    IterationsToComplete(0), RefineIterations(0), ShiftsRefined(0),
+    IterationsToCompleteShift(_shifts.order,0),
+    LoopResidualShift(_shifts.order,0.0),
+    TrueResidualShift(_shifts.order,0.0),
+    shifts(_shifts), ReliableUpdateFreq(_ReliableUpdateFreq),
+    SinglePrecGrid(_SinglePrecGrid), Linop_f(_Linop_f)
+  {
+    GRID_ASSERT(ReliableUpdateFreq > 0);
+  }
+
+  void operator() (LinearOperatorBase<FieldD> &Linop, const FieldD &src, FieldD &psi)
+  {
+    GridBase *grid = src.Grid();
+    int nshift = shifts.order;
+    std::vector<FieldD> results(nshift,grid);
+    (*this)(Linop,src,results,psi);
+  }
+  void operator() (LinearOperatorBase<FieldD> &Linop, const FieldD &src, std::vector<FieldD> &results, FieldD &psi)
+  {
+    int nshift = shifts.order;
+
+    (*this)(Linop,src,results);
+
+    psi = shifts.norm*src;
+    for(int i=0;i<nshift;i++){
+      psi = psi + shifts.residues[i]*results[i];
+    }
+
+    return;
+  }
+
+  void operator() (LinearOperatorBase<FieldD> &Linop_d, const FieldD &src_d, std::vector<FieldD> &psi_d)
+  {
+    GRID_TRACE("ConjugateGradientMultiShiftSingleShifts");
+    typedef ConjugateGradientMultiShiftMixedPrecSupport::ShiftedLinop<FieldD> ShiftedLinopD;
+    typedef ConjugateGradientMultiShiftMixedPrecSupport::ShiftedLinop<FieldF> ShiftedLinopF;
+
+    GridBase *DoublePrecGrid = src_d.Grid();
+
+    ////////////////////////////////////////////////////////////////////////
+    // Convenience references to the info stored in "MultiShiftFunction"
+    ////////////////////////////////////////////////////////////////////////
+    int nshift = shifts.order;
+    std::vector<RealD> &mass(shifts.poles);
+    std::vector<RealD> &mresidual(shifts.tolerances);
+
+    GRID_ASSERT(psi_d.size()==nshift);
+    GRID_ASSERT(mass.size()==nshift);
+    GRID_ASSERT(mresidual.size()==nshift);
+
+    const int primary =0;
+    // Check lightest mass
+    for(int s=0;s<nshift;s++){
+      GRID_ASSERT( mass[s]>= mass[primary] );
+    }
+
+    const int cb = src_d.Checkerboard();
+    const RealD ssq = norm2(src_d);
+    IterationsToComplete = 0;
+    RefineIterations = 0;
+    ShiftsRefined = 0;
+
+    // Handle trivial case of zero src.
+    if( ssq == 0. ){
+      for(int s=0;s<nshift;s++){
+	psi_d[s] = Zero();
+	psi_d[s].Checkerboard() = cb;
+	IterationsToCompleteShift[s] = 0;
+	LoopResidualShift[s] = 0.;
+	TrueResidualShift[s] = 0.;
+      }
+      return;
+    }
+
+    precisionChangeWorkspace pc_wk_s_to_d(DoublePrecGrid,SinglePrecGrid);
+    precisionChangeWorkspace pc_wk_d_to_s(SinglePrecGrid,DoublePrecGrid);
+
+    std::vector<RealD>  rsq(nshift);  // target residual of each shift, squared
+    for(int s=0;s<nshift;s++){
+      rsq[s] = ssq * mresidual[s] * mresidual[s];
+    }
+
+    FieldD r_d(DoublePrecGrid);
+    FieldD tmp_d(DoublePrecGrid);
+    FieldF r_f(SinglePrecGrid);
+    FieldF mmp_f(SinglePrecGrid);
+    std::vector<FieldF> ps_f (nshift, SinglePrecGrid); // Search directions (single precision)
+    std::vector<FieldF> psi_f(nshift, SinglePrecGrid); // Solution increments since the last update (single precision)
+
+    std::vector<RealD>  bs(nshift);
+    std::vector<std::array<RealD,2> >  z(nshift);
+    std::vector<int>     converged(nshift,0);
+
+    ///////////////////////////////////////
+    // Timers
+    ///////////////////////////////////////
+    GridStopWatch AXPYTimer, MatrixTimer, SolverTimer, UpdateTimer, RefineTimer;
+
+    SolverTimer.Start();
+
+    // Wire guess to zero
+    // Residuals "r" are src
+    // First search direction "p" is also src
+    precisionChange(r_f, src_d, pc_wk_d_to_s);
+    for(int s=0;s<nshift;s++){
+      ps_f[s] = r_f;
+      psi_d[s] = Zero();
+      psi_d[s].Checkerboard() = cb;
+    }
+
+    //Primary shift fields CG iteration; the primary search direction is ps_f[0]
+    RealD a,b,c,d;
+    RealD cp,bp; //prev
+
+    cp = ssq;
+
+    //MdagM+m[0]
+    MatrixTimer.Start();
+    Linop_f.HermOp(ps_f[0],mmp_f);
+    MatrixTimer.Stop();
+
+    AXPYTimer.Start();
+    d = real(innerProduct(ps_f[0],mmp_f)) + mass[0]*norm2(ps_f[0]);
+    axpy(mmp_f,mass[0],ps_f[0],mmp_f);
+
+    b = -cp /d;
+
+    // Set up the various shift variables
+    int       iz=0;
+    z[0][1-iz] = 1.0;
+    z[0][iz]   = 1.0;
+    bs[0]      = b;
+    for(int s=1;s<nshift;s++){
+      z[s][1-iz] = 1.0;
+      z[s][iz]   = 1.0/( 1.0 - b*(mass[s]-mass[0]));
+      bs[s]      = b*z[s][iz];
+    }
+
+    // The first increments use the source, which r_f still holds
+    for(int s=0;s<nshift;s++) {
+      axpby(psi_f[s],0.,-bs[s],r_f,r_f);
+    }
+
+    // r += b[0] A.p[0]
+    // c= norm(r)
+    c=axpy_norm(r_f,b,mmp_f,r_f);
+    AXPYTimer.Stop();
+
+    // Add the increments of shift s to its double-precision solution and zero them
+    auto flush = [&](int s) {
+      precisionChange(tmp_d, psi_f[s], pc_wk_s_to_d);
+      axpy(psi_d[s],1.0,tmp_d,psi_d[s]);
+      psi_f[s] = Zero();
+    };
+
+    // Iteration loop
+    int k;
+    bool all_converged = false;
+
+    for (k=1;k<=MaxIterationsMshift && !all_converged;k++){
+
+      a = c /cp;
+      AXPYTimer.Start();
+      axpy(ps_f[0],a,ps_f[0],r_f);
+      for(int s=1;s<nshift;s++){
+	if ( ! converged[s] ) {
+	  RealD as =a *z[s][iz]*bs[s] /(z[s][1-iz]*b);
+	  axpby(ps_f[s],z[s][iz],as,r_f,ps_f[s]);
+	}
+      }
+      AXPYTimer.Stop();
+
+      cp=c;
+      MatrixTimer.Start();
+      Linop_f.HermOp(ps_f[0],mmp_f);
+      MatrixTimer.Stop();
+
+      AXPYTimer.Start();
+      d = real(innerProduct(ps_f[0],mmp_f)) + mass[0]*norm2(ps_f[0]);
+      axpy(mmp_f,mass[0],ps_f[0],mmp_f);
+
+      bp=b;
+      b=-cp/d;
+
+      // Toggle the recurrence history
+      bs[0] = b;
+      iz = 1-iz;
+      for(int s=1;s<nshift;s++){
+	if((!converged[s])){
+	  RealD z0 = z[s][1-iz];
+	  RealD z1 = z[s][iz];
+	  z[s][iz] = z0*z1*bp
+	    / (b*a*(z1-z0) + z1*bp*(1- (mass[s]-mass[0])*b));
+	  bs[s] = b*z[s][iz]/z0; // NB sign  rel to Mike
+	}
+      }
+
+      //Update single precision solution increments
+      for(int s=0;s<nshift;s++){
+	if( (!converged[s]) ) {
+	  axpy(psi_f[s],-bs[s],ps_f[s],psi_f[s]);
+	}
+      }
+
+      c = axpy_norm(r_f,b,mmp_f,r_f);
+      AXPYTimer.Stop();
+
+      //Perform reliable update if necessary
+      if(k % ReliableUpdateFreq == 0){
+	UpdateTimer.Start();
+	for(int s=0;s<nshift;s++){
+	  if( (!converged[s]) ) flush(s);
+	}
+	//Replace r with true residual of the lowest shift, while that shift is still being
+	//updated (afterwards its solution, and so its true residual, no longer changes)
+	if( (!converged[0]) ) {
+	  Linop_d.HermOp(psi_d[0],tmp_d);
+	  axpy(tmp_d,mass[0],psi_d[0],tmp_d);
+	  c = axpy_norm(r_d, -1.0, tmp_d, src_d);
+	  precisionChange(r_f, r_d, pc_wk_d_to_s);
+	}
+	UpdateTimer.Stop();
+      }
+
+      // Convergence checks
+      all_converged = true;
+      for(int s=0;s<nshift;s++){
+
+	if ( (!converged[s]) ){
+	  IterationsToCompleteShift[s] = k;
+
+	  RealD css  = c * z[s][iz]* z[s][iz];
+
+	  if(css<rsq[s]){
+	    converged[s]=1;
+	    UpdateTimer.Start();
+	    flush(s);
+	    UpdateTimer.Stop();
+	  } else {
+	    all_converged=false;
+	  }
+
+	}
+      }
+    }
+    IterationsToComplete = k-1;
+
+    if ( !all_converged ){
+      std::cout<<GridLogMessage<< "ConjugateGradientMultiShiftSingleShifts: Not all shifts have converged iteration "<<IterationsToComplete<<std::endl;
+    }
+    for(int s=0;s<nshift;s++){
+      if( (!converged[s]) ) flush(s);
+    }
+    SolverTimer.Stop();
+
+    // Check answers, and refine those above their tolerance
+    RefineTimer.Start();
+    FieldF x_f(SinglePrecGrid);
+    ConjugateGradient<FieldF> CG_f(1.0, MaxIterations, false);
+    for(int s=0; s < nshift; s++) {
+      ShiftedLinopD Linop_shift_d(Linop_d, mass[s]);
+      ShiftedLinopF Linop_shift_f(Linop_f, mass[s]);
+      bool corrected = false;
+      for(int pass=0;;pass++){
+	Linop_shift_d.HermOp(psi_d[s],tmp_d);
+	RealD rn = axpy_norm(r_d,-1.0,tmp_d,src_d);
+	TrueResidualShift[s] = std::sqrt(rn/ssq);
+	if ( pass==0 ) LoopResidualShift[s] = TrueResidualShift[s];
+	if ( rn <= rsq[s] ) break;
+
+	if ( pass == MaxRefinePasses ) {
+	  // Single-precision corrections have stopped helping: a double-precision CG from the
+	  // current solution, to a little under the tolerance so that the true residual lands
+	  // at or below it
+	  std::cout<<GridLogMessage<<"ConjugateGradientMultiShiftSingleShifts: shift["<<s<<"] true residual "<< TrueResidualShift[s]
+		   << " target " << mresidual[s] << " after "<<pass<<" corrections: double precision CG"<<std::endl;
+	  ConjugateGradient<FieldD> CG_d(0.9*mresidual[s], MaxIterations);
+	  CG_d(Linop_shift_d, src_d, psi_d[s]);
+	  Linop_shift_d.HermOp(psi_d[s],tmp_d);
+	  rn = axpy_norm(r_d,-1.0,tmp_d,src_d);
+	  TrueResidualShift[s] = std::sqrt(rn/ssq);
+	  if ( rn > rsq[s] ) {
+	    std::cout<<GridLogError<<"ConjugateGradientMultiShiftSingleShifts: shift["<<s<<"] true residual "<< TrueResidualShift[s]
+		     << " target " << mresidual[s] << " after the double precision CG"<<std::endl;
+	    GRID_ASSERT(0);
+	  }
+	  corrected = true;
+	  break;
+	}
+
+	// Solve for the correction to half the squared target, so that one pass normally suffices
+	precisionChange(r_f, r_d, pc_wk_d_to_s);
+	x_f = Zero();
+	x_f.Checkerboard() = cb;
+	CG_f.Tolerance = std::sqrt(0.5*rsq[s]/rn);
+	CG_f(Linop_shift_f, r_f, x_f);
+	RefineIterations += CG_f.IterationsToComplete;
+	precisionChange(tmp_d, x_f, pc_wk_s_to_d);
+	axpy(psi_d[s],1.0,tmp_d,psi_d[s]);
+	corrected = true;
+      }
+      if ( corrected ) ShiftsRefined++;
+      std::cout<<GridLogMessage<<"ConjugateGradientMultiShiftSingleShifts: shift["<<s<<"] iterations "<<IterationsToCompleteShift[s]
+	       <<" true residual "<< LoopResidualShift[s] << " refined to " << TrueResidualShift[s]
+	       << " target " << mresidual[s] << std::endl;
+    }
+    RefineTimer.Stop();
+
+    std::cout << GridLogMessage << "ConjugateGradientMultiShiftSingleShifts: Time Breakdown for body"<<std::endl;
+    std::cout << GridLogMessage << "\tSolver    " << SolverTimer.Elapsed()     <<" iterations "<<IterationsToComplete<<std::endl;
+    std::cout << GridLogMessage << "\t\tAXPY    " << AXPYTimer.Elapsed()     <<std::endl;
+    std::cout << GridLogMessage << "\t\tMatrix    " << MatrixTimer.Elapsed()     <<std::endl;
+    std::cout << GridLogMessage << "\t\tReliable update " << UpdateTimer.Elapsed()     <<std::endl;
+    std::cout << GridLogMessage << "\tRefinement " << RefineTimer.Elapsed() <<" shifts "<<ShiftsRefined<<" iterations "<<RefineIterations<<std::endl;
+    std::cout << GridLogMessage << "\tSolver+Refinement " << SolverTimer.Elapsed() + RefineTimer.Elapsed() << std::endl;
+  }
+
+};
+NAMESPACE_END(Grid);
+#endif
