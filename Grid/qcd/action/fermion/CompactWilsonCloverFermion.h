@@ -203,6 +203,10 @@ public:
 
   void MooeeInvDag(const FermionField& in, FermionField& out) override;
 
+  void MooeeSub(const FermionField& in, const FermionField& sub, FermionField& out) override;
+
+  void MooeeDagSub(const FermionField& in, const FermionField& sub, FermionField& out) override;
+
   void Mdir(const FermionField& in, FermionField& out, int dir, int disp) override;
 
   void MdirAll(const FermionField& in, std::vector<FermionField>& out) override;

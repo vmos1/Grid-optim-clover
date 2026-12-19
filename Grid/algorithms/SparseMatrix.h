@@ -79,6 +79,18 @@ public:
   virtual  void MooeeDag    (const Field &in, Field &out)=0;
   virtual  void MooeeInvDag (const Field &in, Field &out)=0;
 
+  // out = Mooee in - sub (and with MooeeDag): the last step of a Schur complement.
+  // in, sub and out are three different fields. An operator whose Mooee is site local
+  // can override these to make it one pass.
+  virtual  void MooeeSub    (const Field &in, const Field &sub, Field &out) {
+    Mooee(in,out);
+    axpy(out,-1.0,sub,out);
+  }
+  virtual  void MooeeDagSub (const Field &in, const Field &sub, Field &out) {
+    MooeeDag(in,out);
+    axpy(out,-1.0,sub,out);
+  }
+
   //////////////////////////////////////////////////////////////////////
   // Copy of this operator on grids whose communicator is split into
   // partitions of MPI layout mpi_split. Collective over the full
