@@ -22,12 +22,16 @@
 # Options, read before the scrub:
 #   N_TRAJ           trajectories WITH the Metropolis test, default 1
 #   NO_METROP        trajectories WITHOUT the test, run first and in addition to N_TRAJ, default 0.
-#                    Grid's NoMetropolisUntil: they are always accepted
+#                    Grid's NoMetropolisUntil: they are always accepted. At most 5 per chain:
+#                    a fresh start may skip the test for up to 5, a resume from checkpoint n for
+#                    up to 5 - n (trajectories count from 0 at the fresh start)
 #   GAUGE_START      cold, tepid or hot: the start of a fresh chain (required without RESUME_FROM,
 #                    refused with it)
 #   HMC_SEED_OFFSET  default 0; fresh start only, a resume restores both RNGs
 #   RESUME_FROM      run dir of an earlier traj72_puregrid_lq3.sh run with the same action: continue
 #                    its chain from its last complete checkpoint
+#   RESUME_TRAJ      with RESUME_FROM: continue from this complete checkpoint instead of the last;
+#                    the earlier run's later trajectories are not part of the new chain
 #   LADDER           Hasenbusch masses, light first, tail last, default
 #                    -0.2423,-0.2385,-0.2320,-0.2180,-0.1870 (ratio rungs 0..3, tail -0.1870)
 #   MDSTEPS          outer force-gradient steps per trajectory (TRAJL 1.0), default 16
@@ -111,6 +115,7 @@ G_NOMET=${NO_METROP:-0}
 G_START=${GAUGE_START:-}
 SEED_REQ=${HMC_SEED_OFFSET:-}
 RESUME_FROM=${RESUME_FROM:-}
+RESUME_TRAJ_REQ=${RESUME_TRAJ:-}
 G_LADDER=${LADDER:--0.2423,-0.2385,-0.2320,-0.2180,-0.1870}
 G_MDSTEPS=${MDSTEPS:-16}
 G_RAT_LO=${RAT_LO:-7e-4}
@@ -123,8 +128,10 @@ TIMEOUT_MIN=${TIMEOUT_MIN:-210}
 [[ "$G_NTRAJ" =~ ^[1-9][0-9]*$ ]] || die "N_TRAJ must be a positive integer, got '$G_NTRAJ'"
 [[ "$G_NOMET" =~ ^[0-9]+$ ]] || die "NO_METROP must be a non-negative integer, got '$G_NOMET'"
 [ -z "$SEED_REQ" ] || [[ "$SEED_REQ" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$SEED_REQ'"
+[ -z "$RESUME_TRAJ_REQ" ] || [[ "$RESUME_TRAJ_REQ" =~ ^[0-9]+$ ]] || die "RESUME_TRAJ must be a non-negative integer, got '$RESUME_TRAJ_REQ'"
 if [ -z "$RESUME_FROM" ]; then
   [[ "$G_START" =~ ^(cold|tepid|hot)$ ]] || die "a fresh chain needs GAUGE_START=cold, tepid or hot, got '$G_START'. $USAGE"
+  [ -z "$RESUME_TRAJ_REQ" ] || die "RESUME_TRAJ=$RESUME_TRAJ_REQ needs RESUME_FROM"
 else
   [ -z "$G_START" ] || die "GAUGE_START=$G_START is for a fresh chain; unset it to resume from $RESUME_FROM"
 fi
@@ -301,8 +308,15 @@ else
   [ "$(prev_field PHYS)" = "$PHYS" ] || die "action of $PREV differs: theirs '$(prev_field PHYS)', ours '$PHYS'"
   ALGO_PREV=$(prev_field ALGO)
   [ -d "$PREV/ckpt" ] || die "no ckpt directory in $PREV"
-  RESUME_N=$(complete_ckpts "$PREV/hmc.log" | tail -1)
-  [ -n "$RESUME_N" ] || die "$PREV wrote no complete checkpoint"
+  LAST_N=$(complete_ckpts "$PREV/hmc.log" | tail -1)
+  [ -n "$LAST_N" ] || die "$PREV wrote no complete checkpoint"
+  RESUME_N=$LAST_N
+  if [ -n "$RESUME_TRAJ_REQ" ]; then
+    complete_ckpts "$PREV/hmc.log" | grep -qx "$((10#$RESUME_TRAJ_REQ))" \
+      || die "checkpoint $RESUME_TRAJ_REQ of $PREV is not complete (complete: $(complete_ckpts "$PREV/hmc.log" | tr '\n' ' '))"
+    RESUME_N=$((10#$RESUME_TRAJ_REQ))
+    [ "$RESUME_N" -eq "$LAST_N" ] || echo "NOTE: resuming from checkpoint $RESUME_N of $PREV, whose last complete checkpoint is $LAST_N: its trajectories $RESUME_N..$((LAST_N - 1)) are not part of this chain"
+  fi
   PREV_LAT=$PREV/ckpt/ckpoint_lat.$RESUME_N
   PREV_RNG=$PREV/ckpt/ckpoint_rng.$RESUME_N
   { [ -f "$PREV_LAT" ] && [ -f "$PREV_RNG" ]; } || die "checkpoint $RESUME_N of $PREV is logged but a file is missing"
@@ -318,6 +332,13 @@ else
   CHAIN=$(prev_field CHAIN)
   SEGMENT=$(( $(prev_field SEGMENT) + 1 ))
 fi
+# At most MAX_NO_METROP trajectories of a chain may skip the Metropolis test. Trajectories count
+# from 0 at the fresh start, so checkpoint n follows n trajectories and a resume from it may skip
+# at most MAX_NO_METROP - n more.
+MAX_NO_METROP=5
+NOMET_LEFT=$(( MAX_NO_METROP - ${RESUME_N:-0} ))
+[ "$NOMET_LEFT" -ge 0 ] || NOMET_LEFT=0
+[ "$G_NOMET" -le "$NOMET_LEFT" ] || die "NO_METROP=$G_NOMET: at most $MAX_NO_METROP trajectories of a chain may skip the Metropolis test, $NOMET_LEFT left from ${START_TAG:-this start}"
 
 # ---- 10. Run directory and checkpoints (on Lustre, inside the run dir) --------------------------
 RUN_DIR=$ROOT/runs/${DATE_TAG}_${RUN}
