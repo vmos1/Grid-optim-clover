@@ -29,7 +29,8 @@
 // Inherits refresh() and S() from the base (run multishift CG in double once
 // per trajectory; keeping them full-DP avoids any accept/reject bias).
 // Overrides deriv() to use ConjugateGradientMultiShiftMixedPrec for the
-// MD force evaluation -- the dominant cost.
+// MD force evaluation -- the dominant cost -- or, with HASEN_GRID_STRANGE_SINGLE_LOOP=1,
+// MultiShiftSingleLoopCG (hasen/multishift_single_loop.h).
 
 #include <Grid/qcd/action/pseudofermion/OneFlavourSchurCloverRationalAction.h>
 #include <Grid/qcd/action/fermion/WilsonCloverFermion.h>
@@ -38,6 +39,8 @@
 // Fused clover force (opt-in, HASEN_GRID_FUSED_CLOVER_FORCE=1).
 #include <Grid/qcd/action/pseudofermion/hasen/fused_clover_force.h>
 #include <Grid/qcd/action/pseudofermion/hasen/import_guard.h>
+#include <Grid/qcd/action/pseudofermion/hasen/default_on_switch.h>
+#include <Grid/qcd/action/pseudofermion/hasen/multishift_single_loop.h>
 
 NAMESPACE_BEGIN(Grid);
 
@@ -51,6 +54,27 @@ NAMESPACE_BEGIN(Grid);
 // parsed by ImportSkipEnv (import_guard.h), the strict 0/1 reader of the hasen switches.
 inline bool RationalForceTimersEnabled() {
   static const bool on = ImportSkipEnv("HASEN_GRID_STRANGE_TIMERS");
+  return on;
+}
+// Solver of the force's multishift system (both read once, strict 0/1, default 0):
+//   HASEN_GRID_STRANGE_SINGLE_LOOP=1  MultiShiftSingleLoopCG (hasen/multishift_single_loop.h)
+//                                     instead of ConjugateGradientMultiShiftMixedPrec. Both return
+//                                     every shift at a double-precision true residual at or below
+//                                     the force tolerance, so the force changes at that level only.
+//   HASEN_GRID_STRANGE_LOOP_FLOOR=1   with the above: the multishift loop stops at the
+//                                     single-precision floor and the refinement does the rest.
+inline bool RationalForceSingleLoopEnabled() {
+  static const bool on = HasenSwitch(
+      "HASEN_GRID_STRANGE_SINGLE_LOOP", false,
+      "0 (ConjugateGradientMultiShiftMixedPrec; unset or empty = 0, the default) or 1 "
+      "(MultiShiftSingleLoopCG).");
+  return on;
+}
+inline bool RationalForceLoopFloorEnabled() {
+  static const bool on = HasenSwitch(
+      "HASEN_GRID_STRANGE_LOOP_FLOOR", false,
+      "0 (the multishift loop runs to the force tolerance; unset or empty = 0, the default) or 1 "
+      "(it stops at the single-precision floor); read only with HASEN_GRID_STRANGE_SINGLE_LOOP=1.");
   return on;
 }
 struct RationalPhaseClock {
@@ -131,11 +155,21 @@ class OneFlavourSchurCloverRationalActionMP
     SchurDifferentiableOperator<ImplD> Mpc(FermOp);
     SchurDifferentiableOperator<ImplF> Mpc_f(opF_);
 
-    ConjugateGradientMultiShiftMixedPrec<FermionField,
-                                         typename ImplF::FermionField>
-        msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
-    clk.lap(t_setup);
-    msCG(Mpc, PhiOdd, MPhi_k);
+    if (RationalForceSingleLoopEnabled()) {
+      // All shift fields in single precision, solutions verified in double (header notes of
+      // hasen/multishift_single_loop.h).
+      MultiShiftSingleLoopCG<FermionField, typename ImplF::FermionField>
+          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_,
+               RationalForceLoopFloorEnabled());
+      clk.lap(t_setup);
+      msCG(Mpc, PhiOdd, MPhi_k);
+    } else {
+      ConjugateGradientMultiShiftMixedPrec<FermionField,
+                                           typename ImplF::FermionField>
+          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+      clk.lap(t_setup);
+      msCG(Mpc, PhiOdd, MPhi_k);
+    }
     clk.lap(t_solve);
 
     dSdU = Zero();
