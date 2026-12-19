@@ -1,0 +1,423 @@
+#!/bin/bash
+# =============================================================================
+# traj72_puregrid_lq3.sh -- HMC trajectories of the compact-Schur driver at 72^3x144 on lq3 (CPU),
+# run INSIDE a Slurm job (never submits). The physical-pion-mass point of the cl21 action:
+# beta 6.3, u0 0.84570646270714, c_sw 1.20536588031793, stout rho 0.125 x 1, light -0.2423,
+# strange -0.2050. Default layout --mpi 3.2.2.4 (48 ranks; 4 nodes x 12 ranks x 5 cores gives a
+# local volume of 24.36.36.36), srun --mpi=pmix --cpu-bind=cores in one step over all nodes.
+#
+# Built on traj48_puregrid_lq3.sh (same machine layer, checks, checkpoints, resume and summary),
+# with two differences:
+#   - the start is a generated field (GAUGE_START cold, tepid or hot) or a checkpoint of an earlier
+#     run of THIS launcher (RESUME_FROM); there is no imported configuration;
+#   - only the action is fixed. The algorithm (ladder, steps, rational, solver routes, Metropolis
+#     warm-up) is the caller's, so it can change from one segment of a chain to the next while the
+#     field thermalizes. A resume refuses a different action (PHYS) and reports a different
+#     algorithm (ALGO).
+# A gauge + RNG checkpoint (31 GB + 5.6 GB at this volume) is written after every trajectory.
+#
+# Usage (inside a job; one line):
+#   BIN=<binary> RUN=<name> GAUGE_START=hot [options] bash traj72_puregrid_lq3.sh
+#   BIN=<binary> RUN=<name> RESUME_FROM=<run dir> [options] bash traj72_puregrid_lq3.sh
+# Options, read before the scrub:
+#   N_TRAJ           trajectories WITH the Metropolis test, default 1
+#   NO_METROP        trajectories WITHOUT the test, run first and in addition to N_TRAJ, default 0.
+#                    Grid's NoMetropolisUntil: they are always accepted
+#   GAUGE_START      cold, tepid or hot: the start of a fresh chain (required without RESUME_FROM,
+#                    refused with it)
+#   HMC_SEED_OFFSET  default 0; fresh start only, a resume restores both RNGs
+#   RESUME_FROM      run dir of an earlier traj72_puregrid_lq3.sh run with the same action: continue
+#                    its chain from its last complete checkpoint
+#   LADDER           Hasenbusch masses, light first, tail last, default
+#                    -0.2423,-0.2385,-0.2320,-0.2180,-0.1870 (ratio rungs 0..3, tail -0.1870)
+#   MDSTEPS          outer force-gradient steps per trajectory (TRAJL 1.0), default 16
+#   RAT_LO, RAT_HI, RAT_DEGREE   the strange rational, default 7e-4, 35.0, 20
+#   RAT_BOUNDS_CHECK_FREQ   check the strange bounds every n-th refresh, default 10 (0 = off)
+#   RAT_BOUNDS_CHECK_ABORT  1 = abort on a failure (default), 0 = WARNING line and continue
+#   MPI_GEOM         default 3.2.2.4; the product must equal the job's ranks
+#   TIMEOUT_MIN      default 210; the trajectory in flight at the limit is lost
+#   GRID_EXTRA_ARGS  appended verbatim to the Grid flags (e.g. --dslash-asm)
+#   HASEN_GRID_*, GRID_MG_*   routes, speed-ups and multigrid tunables, passed through and recorded.
+#                    The four rung routes (HASEN_GRID_MG_RUNGS, HASEN_GRID_MG_HEATBATH_RUNGS,
+#                    HASEN_GRID_MIXED_CG_RUNGS, HASEN_GRID_MIXED_CG_HEATBATH_RUNGS) default to none,
+#                    i.e. CG on every rung. With the multigrid on, give GRID_MG_BLOCK and
+#                    GRID_MG_BLOCK2 that fit 72^3x144 (e.g. 4.6.6.6 and 3.3.3.3 at 3.2.2.4; the
+#                    geometry check below refuses the driver's defaults)
+#   WS               workspace root (inputs/, runs/), default /lustre2/nplqcd/vayyar/grid_qcd
+#
+# Output: runs/<YYYY_M_D>_<RUN>/ with hmc.log, ckpt/ and numa_binding.txt. Line 1 of hmc.log is the
+# ENV line (TRAJ72_PUREGRID), then GRID_HASH, BIN_PATH, NUMA, CMD and LAUNCH. Refuses to overwrite.
+# =============================================================================
+set -o pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)
+REPO=$(cd "$HERE/../../.." && pwd)
+ROOT=${WS:-/lustre2/nplqcd/vayyar/grid_qcd}
+SELF=$(readlink -f "${BASH_SOURCE[0]:-$0}")
+LQ3_MPI_DIR=/lustre2/nplqcd/install/openmpi-4.1.8-ucx-gcc15
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+USAGE="usage: BIN=<binary> RUN=<name> {GAUGE_START=cold|tepid|hot | RESUME_FROM=<run dir>} bash $0 (inside a Slurm job)"
+NUM_RE='^-?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$'
+
+# Trajectory numbers whose checkpoint is complete in a log of this driver (both "Written" lines).
+complete_ckpts() {
+  awk '/Written BINARY RNG / { f = $0; sub(/ checksum .*/, "", f)
+                               if (f ~ /ckpoint_rng\.[0-9]+$/) { sub(/.*ckpoint_rng\./, "", f); r[f] = 1 } }
+       /Written ILDG Configuration on / { f = $0; sub(/ checksum .*/, "", f)
+                               if (f ~ /ckpoint_lat\.[0-9]+$/) { sub(/.*ckpoint_lat\./, "", f); l[f] = 1 } }
+       END { for (n in l) if (n in r) print n }' "$1" | sort -n
+}
+
+# Per-trajectory table: wall_s = MD only (H before -> H after), cycle_s = Grid's "Total time for
+# trajectory". M is ACC/REJ for a tested trajectory and "-" for one run without the test.
+traj_table() {
+  awk -v lo="$2" -v hi="$3" '
+    function after(key,   i) { for (i = 1; i < NF; i++) if ($i == key) return $(i + 1); return "" }
+    /-- # Trajectory = /              { n = $NF + 1; if (!(n in seen)) { seen[n] = 1; ord[++cnt] = n } }
+    /Total H before trajectory = /    { hb[n] = $NF; tb[n] = $5 }
+    /Total H after trajectory /       { ha[n] = after("="); dh[n] = $NF; ta[n] = $5 }
+    /exp\(-dH\) = /                   { ex[n] = after("=") }
+    /Metropolis_test -- ACCEPTED/     { ac[n] = "ACC" }
+    /Metropolis_test -- REJECTED/     { ac[n] = "REJ" }
+    /Total time for trajectory \(s\): / { cy[n] = $NF }
+    /Plaquette: \[ /                  { k = after("["); if (!(k in pu)) pu[k] = $NF; else if (!(k in ps)) ps[k] = $NF }
+    END {
+      printf "%-6s %-3s %-20s %-20s %-20s %-10s %-8s %-8s %-18s %-18s\n", "traj", "M", "H_before", "H_after", "dH", "exp(-dH)", "wall_s", "cycle_s", "plaq_thin", "plaq_smeared"
+      na = 0; nd = 0
+      for (j = 1; j <= cnt; j++) {
+        n = ord[j]; if (n + 0 < lo + 0 || n + 0 > hi + 0) continue
+        w = ((n in tb) && (n in ta)) ? sprintf("%.1f", ta[n] - tb[n]) : "-"
+        printf "%-6s %-3s %-20s %-20s %-20s %-10s %-8s %-8s %-18s %-18s\n", n, (n in ac) ? ac[n] : "-", (n in hb) ? hb[n] : "-", (n in ha) ? ha[n] : "-", (n in dh) ? dh[n] : "-", (n in ex) ? ex[n] : "-", w, (n in cy) ? cy[n] : "-", (n in pu) ? pu[n] : "-", (n in ps) ? ps[n] : "-"
+        if (n in ac) { nd++; if (ac[n] == "ACC") na++ }
+      }
+      printf "Metropolis: %d accepted of %d decided\n", na, nd
+    }' "$1"
+}
+
+# ---- 1. Inputs (all read before the scrub in section 3) ------------------------------------------
+[ -n "${SLURM_JOB_ID:-}" ] || die "not inside a Slurm job (SLURM_JOB_ID unset). $USAGE"
+[ -n "${BIN:-}" ] || die "BIN is not set. $USAGE"
+[ -n "${RUN:-}" ] || die "RUN is not set. $USAGE"
+[[ "$RUN" =~ ^[A-Za-z0-9._-]+$ ]] || die "RUN may contain only letters, digits, '.', '_' and '-', got '$RUN'"
+{ [ -f "$BIN" ] && [ -x "$BIN" ]; } || die "BIN is not an executable file: $BIN"
+BIN=$(readlink -f "$BIN")
+[ -d "$ROOT/inputs" ] && [ -d "$ROOT/runs" ] || die "workspace root $ROOT has no inputs/ or runs/ (set WS)"
+BIN_SHA256=$(sha256sum "$BIN" | cut -d' ' -f1)
+DATE_TAG=$(date +%Y_%-m_%-d)
+G_NTRAJ=${N_TRAJ:-1}
+G_NOMET=${NO_METROP:-0}
+G_START=${GAUGE_START:-}
+SEED_REQ=${HMC_SEED_OFFSET:-}
+RESUME_FROM=${RESUME_FROM:-}
+G_LADDER=${LADDER:--0.2423,-0.2385,-0.2320,-0.2180,-0.1870}
+G_MDSTEPS=${MDSTEPS:-16}
+G_RAT_LO=${RAT_LO:-7e-4}
+G_RAT_HI=${RAT_HI:-35.0}
+G_RAT_DEG=${RAT_DEGREE:-20}
+G_RBC_FREQ=${RAT_BOUNDS_CHECK_FREQ:-10}
+G_RBC_ABORT=${RAT_BOUNDS_CHECK_ABORT:-1}
+G_MPI=${MPI_GEOM:-3.2.2.4}
+TIMEOUT_MIN=${TIMEOUT_MIN:-210}
+[[ "$G_NTRAJ" =~ ^[1-9][0-9]*$ ]] || die "N_TRAJ must be a positive integer, got '$G_NTRAJ'"
+[[ "$G_NOMET" =~ ^[0-9]+$ ]] || die "NO_METROP must be a non-negative integer, got '$G_NOMET'"
+[ -z "$SEED_REQ" ] || [[ "$SEED_REQ" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$SEED_REQ'"
+if [ -z "$RESUME_FROM" ]; then
+  [[ "$G_START" =~ ^(cold|tepid|hot)$ ]] || die "a fresh chain needs GAUGE_START=cold, tepid or hot, got '$G_START'. $USAGE"
+else
+  [ -z "$G_START" ] || die "GAUGE_START=$G_START is for a fresh chain; unset it to resume from $RESUME_FROM"
+fi
+[[ "$G_LADDER" =~ ^-?[0-9]*\.?[0-9]+(,-?[0-9]*\.?[0-9]+)+$ ]] || die "LADDER must be a comma list of at least two masses, got '$G_LADDER'"
+[[ "$G_MDSTEPS" =~ ^[1-9][0-9]*$ ]] || die "MDSTEPS must be a positive integer, got '$G_MDSTEPS'"
+[[ "$G_RAT_LO" =~ $NUM_RE && "$G_RAT_HI" =~ $NUM_RE ]] || die "RAT_LO and RAT_HI must be numbers, got '$G_RAT_LO' and '$G_RAT_HI'"
+awk -v a="$G_RAT_LO" -v b="$G_RAT_HI" 'BEGIN { exit !(a + 0 > 0 && b + 0 > a + 0) }' || die "need 0 < RAT_LO < RAT_HI, got $G_RAT_LO and $G_RAT_HI"
+[[ "$G_RAT_DEG" =~ ^[1-9][0-9]*$ ]] || die "RAT_DEGREE must be a positive integer, got '$G_RAT_DEG'"
+[[ "$G_RBC_FREQ" =~ ^[0-9]+$ ]] || die "RAT_BOUNDS_CHECK_FREQ must be a non-negative integer, got '$G_RBC_FREQ'"
+[[ "$G_RBC_ABORT" =~ ^[01]$ ]] || die "RAT_BOUNDS_CHECK_ABORT must be 0 or 1, got '$G_RBC_ABORT'"
+[[ "$G_MPI" =~ ^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*$ ]] || die "MPI_GEOM must look like 3.2.2.4, got '$G_MPI'"
+[[ "$TIMEOUT_MIN" =~ ^[1-9][0-9]*$ ]] || die "TIMEOUT_MIN must be a positive integer (minutes), got '$TIMEOUT_MIN'"
+# Ranks = the job's tasks; the decomposition must use all of them.
+NODES=${SLURM_JOB_NUM_NODES:?SLURM_JOB_NUM_NODES unset}
+NTASKS=${SLURM_NTASKS:?SLURM_NTASKS unset (give the job --ntasks-per-node)}
+PER_NODE=$(( NTASKS / NODES ))
+[ $(( PER_NODE * NODES )) -eq "$NTASKS" ] || die "$NTASKS tasks do not split evenly over $NODES nodes"
+IFS=. read -r M1 M2 M3 M4 <<< "$G_MPI"
+[ $(( M1 * M2 * M3 * M4 )) -eq "$NTASKS" ] || die "MPI_GEOM=$G_MPI needs $(( M1 * M2 * M3 * M4 )) ranks, the job has $NTASKS"
+CPT=${SLURM_CPUS_PER_TASK:?SLURM_CPUS_PER_TASK unset (give the job --cpus-per-task)}
+[[ "$CPT" =~ ^[1-9][0-9]*$ ]] || die "SLURM_CPUS_PER_TASK must be a positive integer, got '$CPT'"
+
+# ---- 2. Environment, loader and release checks -------------------------------------------------
+export LQ_TARGET=cpu WS=$ROOT
+# shellcheck source=/dev/null
+source "$REPO/machines/lq.sh" || die "sourcing $REPO/machines/lq.sh failed (LQ_TARGET=cpu needs an EL9 lq3 node)"
+set -u
+[ "${LQ_CPU_MPI_ROOT:-}" = "$LQ3_MPI_DIR" ] || die "machines/lq.sh set LQ_CPU_MPI_ROOT='${LQ_CPU_MPI_ROOT:-}', expected $LQ3_MPI_DIR"
+LDD_OUT=$(ldd "$BIN" 2>&1) || die "ldd failed on $BIN: $LDD_OUT"
+if printf '%s\n' "$LDD_OUT" | grep -q 'not found'; then
+  printf '%s\n' "$LDD_OUT" | grep 'not found' >&2
+  die "ldd reports unresolved libraries for $BIN on $(hostname)"
+fi
+LIBMPI=$(printf '%s\n' "$LDD_OUT" | grep -o -m1 '/[^ ]*libmpi\.so[^ ]*' || true)
+[[ "$LIBMPI" == "$LQ3_MPI_DIR/"* ]] || die "$BIN loads libmpi from '$LIBMPI', not Grid-CPU's OpenMPI 4.1.8 ($LQ3_MPI_DIR)"
+PROV=$(dirname "$(dirname "$BIN")")/PROVENANCE.txt
+if [ -f "$PROV" ]; then
+  WANT=$(grep -m1 '^exe:' "$PROV" | grep -o 'sha256=[0-9a-f]*' | cut -d= -f2)
+  [ "$WANT" = "$BIN_SHA256" ] || die "sha256 of $BIN is $BIN_SHA256, its release record $PROV says '${WANT}'"
+fi
+for name in GAUGE_START RAT_BOUNDS_CHECK_FREQ; do
+  grep -q -a -F "$name" "$BIN" || die "$BIN predates $name"
+done
+command -v numactl >/dev/null 2>&1 || die "numactl not found on $(hostname)"
+
+# ---- 3. Clear every knob this run does not set --------------------------------------------------
+while read -r v; do
+  unset "$v"
+done < <(compgen -e | grep -E '^(HASEN_|FORCES_|CKPT_|WCF_|INTEGRATOR_VERBOSE_MEM$|STRANGE_EVEN$|NO_METROP$|IMPORT_CFG$|N_TRAJ$|HMC_SEED_OFFSET$|GAUGE_START$|RAT_DEGREE_MD$|TUNE_CG_TOL_STRANGE_MD$|RAT_BOUNDS_CHECK_)' | grep -v -E '^(HASEN_GRID_|GRID_MG_)')
+
+# ---- 4. The action (fixed; a resume must match it) ------------------------------------------------
+export LATT=72.72.72.144
+export BETA=6.3
+export U0=0.84570646270714           # the driver's own default 1.0 is tree level, wrong here
+export CSW=1.20536588031793
+export MASS_LIGHT=-0.2423            # must equal the first LADDER entry
+export MASS_STRANGE=-0.2050
+export STOUT_RHO=0.125 STOUT_NSMEAR=1
+PHYS="$LATT:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR"
+
+# ---- 5. The algorithm (the caller's; may change between segments) ---------------------------------
+IFS=, read -r -a LAD <<< "$G_LADDER"
+awk -v a="${LAD[0]}" -v b="$MASS_LIGHT" 'BEGIN { exit !(a + 0 == b + 0) }' || die "LADDER must start at the light mass $MASS_LIGHT, got ${LAD[0]}"
+NRUNG=$(( ${#LAD[@]} - 1 ))          # ratio rungs 0..NRUNG-1; the last entry is the tail
+export HASEN_LADDER=$G_LADDER
+export HASEN_TAIL_LEVEL=inner
+export INTEGRATOR=ForceGradient
+export GAUGE_INNER_MULT=2
+export TRAJL=1.0
+export MDSTEPS=$G_MDSTEPS
+export RAT_LO=$G_RAT_LO RAT_HI=$G_RAT_HI RAT_DEGREE=$G_RAT_DEG
+export RAT_BOUNDS_CHECK_FREQ=$G_RBC_FREQ RAT_BOUNDS_CHECK_TOL=1e-6 RAT_BOUNDS_CHECK_ABORT=$G_RBC_ABORT
+RAT_BC_TAG=$RAT_BOUNDS_CHECK_FREQ/$RAT_BOUNDS_CHECK_TOL/$RAT_BOUNDS_CHECK_ABORT
+export N_TRAJ=$G_NTRAJ
+export NO_METROP=$G_NOMET
+METROP_TAG=on
+[ "$G_NOMET" -eq 0 ] || METROP_TAG=off_first_$G_NOMET
+export TUNE_CG_TOL_DERIV=1e-11
+export TUNE_CG_TOL_ACTION=1e-12
+export TUNE_CG_TOL_STRANGE=1e-9
+
+# ---- 6. Rung solver routes and production speed-ups ----------------------------------------------
+# Routes default to none (CG on every rung). A non-empty route must list ratio rungs of this ladder
+# and be named in $BIN (an older binary would silently run CG).
+for v in HASEN_GRID_MG_RUNGS HASEN_GRID_MG_HEATBATH_RUNGS HASEN_GRID_MIXED_CG_RUNGS HASEN_GRID_MIXED_CG_HEATBATH_RUNGS; do
+  if [ -n "${!v:-}" ]; then
+    [[ "${!v}" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "$v must be a comma list of ratio rungs, got '${!v}'"
+    IFS=, read -r -a RR <<< "${!v}"
+    for r in "${RR[@]}"; do
+      [ "$r" -lt "$NRUNG" ] || die "$v lists rung $r, but the ladder has ratio rungs 0..$(( NRUNG - 1 ))"
+    done
+    grep -q -a -F "$v" "$BIN" || die "$BIN has no $v support"
+    export "$v"
+  else
+    unset "$v"
+  fi
+done
+# The seven validated speed-ups, ON unless the caller sets VAR=0 (each has a CPU code path).
+for v in HASEN_GRID_FUSED_CLOVER_FORCE HASEN_GRID_DEVICE_CB HASEN_GRID_BATCH_SMEAR HASEN_GRID_IMPORT_SKIP HASEN_GRID_SHARE_FIELDSTRENGTH HASEN_GRID_GPU_CLOVER_INV HASEN_GRID_CLOVER_STENCIL; do
+  if [ -z "${!v:-}" ]; then
+    grep -q -a -F "$v" "$BIN" || die "$BIN predates $v"
+    export "$v=1"
+  fi
+done
+# Three later ones, ON when the binary has the name and the caller did not set it.
+for v in HASEN_GRID_SHARE_OP_FIELDS HASEN_GRID_RELIABLE_CG HASEN_GRID_FUSED_OUTER; do
+  if [ -z "${!v:-}" ] && grep -q -a -F "$v" "$BIN"; then
+    export "$v=1"
+  fi
+done
+HASEN_GRID_EXTRA=
+while read -r v; do
+  [ -n "$v" ] || continue
+  HASEN_GRID_EXTRA="$HASEN_GRID_EXTRA$v=${!v} "
+  [ "${!v}" = 0 ] || grep -q -a -F "$v" "$BIN" || die "$v is set but $BIN does not contain that name"
+done < <(compgen -e | grep '^HASEN_GRID_' | grep -v -x -E 'HASEN_GRID_(MG_RUNGS|MG_HEATBATH_RUNGS|MIXED_CG_RUNGS|MIXED_CG_HEATBATH_RUNGS)')
+GRID_MG_ENV=$(compgen -e | grep -E '^GRID_MG_' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)
+ROUTES_TAG="mg=${HASEN_GRID_MG_RUNGS:-none}/mghb=${HASEN_GRID_MG_HEATBATH_RUNGS:-none}/mixed=${HASEN_GRID_MIXED_CG_RUNGS:-none}/mixedhb=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"
+ALGO="$HASEN_LADDER:$HASEN_TAIL_LEVEL:$INTEGRATOR:$MDSTEPS:$GAUGE_INNER_MULT:$TRAJL:$RAT_LO/$RAT_HI/$RAT_DEGREE:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE:$ROUTES_TAG:md_double=${HASEN_GRID_STRANGE_MD_DOUBLE:-0}"
+
+# ---- 7. MG geometry check ------------------------------------------------------------------------
+# The multigrid's levels are the lattice / GRID_MG_BLOCK (driver default 4.4.4.4) and that /
+# GRID_MG_BLOCK2 (default 2.3.3.3). On every level each rank's extent must be whole, divisible by
+# the fp32 SIMD layout 1.2.2.2 in y, z, t, and the red-black half of x must split evenly over the
+# x ranks; a bad layout otherwise dies minutes into the run. At 3.2.2.4, blocks 4.6.6.6 / 3.3.3.3
+# give levels 18.12.12.24 and 6.4.4.8 and pass.
+if [ -n "${HASEN_GRID_MG_RUNGS:-}${HASEN_GRID_MG_HEATBATH_RUNGS:-}" ]; then
+  IFS=. read -r -a L <<< "$LATT"
+  IFS=. read -r -a P <<< "$G_MPI"
+  IFS=. read -r -a B1 <<< "${GRID_MG_BLOCK:-4.4.4.4}"
+  IFS=. read -r -a B2 <<< "${GRID_MG_BLOCK2:-2.3.3.3}"
+  S=(1 2 2 2)
+  for d in 0 1 2 3; do
+    for lvl in 0 1 2; do
+      case $lvl in
+        0) g=${L[$d]} ;;
+        1) [ $(( L[d] % B1[d] )) -eq 0 ] || die "MG geometry: dim $d lattice ${L[$d]} not divisible by GRID_MG_BLOCK ${B1[$d]}"
+           g=$(( L[d] / B1[d] )) ;;
+        2) [ $(( g % B2[d] )) -eq 0 ] || die "MG geometry: dim $d level-1 extent $g not divisible by GRID_MG_BLOCK2 ${B2[$d]}"
+           g=$(( g / B2[d] )) ;;
+      esac
+      [ $(( g % P[d] )) -eq 0 ] || die "MG geometry: dim $d level-$lvl extent $g not divisible by $G_MPI's ${P[$d]} ranks"
+      [ $(( (g / P[d]) % S[d] )) -eq 0 ] || die "MG geometry: dim $d level-$lvl local extent $(( g / P[d] )) not divisible by the fp32 SIMD layout ${S[$d]} (change MPI_GEOM or the blocks)"
+      if [ "$d" = 0 ]; then
+        { [ $(( g % 2 )) -eq 0 ] && [ $(( (g / 2) % P[0] )) -eq 0 ]; } || die "MG geometry: x level-$lvl extent $g: its red-black half does not split over ${P[0]} x ranks"
+      fi
+    done
+  done
+fi
+
+# ---- 8. Threads and Grid flags ---------------------------------------------------------------------
+read -r -a EXTRA <<< "${GRID_EXTRA_ARGS:-}"
+export OMP_NUM_THREADS=$CPT OMP_PLACES=cores OMP_PROC_BIND=close
+GRID_ARGS=(--grid "$LATT" --mpi "$G_MPI" --threads "$CPT" --shm 2048 "${EXTRA[@]}")
+
+# ---- 9. Start: a generated field, or resume ---------------------------------------------------------
+V=1
+for x in ${LATT//./ }; do V=$(( V * x )); done
+LAT_MIN=$(( V * 4 * 9 * 16 ))        # ILDG payload, IEEE64BIG
+RNG_MIN=$(( 104 * (V + 1) ))         # RNG_SITMO state + the serial RNG
+PREV= PREV_ENV= PREV_LAT= PREV_RNG= PREV_RNG_CSUM= PREV_PLAQ= RESUME_N= ALGO_PREV=
+prev_field() { printf '%s\n' "$PREV_ENV" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
+if [ -z "$RESUME_FROM" ]; then
+  MODE=fresh
+  export GAUGE_START=$G_START HMC_SEED_OFFSET=${SEED_REQ:-0}
+  SEED_TAG=$HMC_SEED_OFFSET START_TAG=gauge_$G_START
+  CHAIN=${DATE_TAG}_${RUN} SEGMENT=1
+else
+  MODE=resume
+  PREV=$(readlink -f "$RESUME_FROM") || die "RESUME_FROM does not resolve: $RESUME_FROM"
+  [ -f "$PREV/hmc.log" ] || die "no hmc.log in $PREV"
+  PREV_ENV=$(head -1 "$PREV/hmc.log")
+  case "$PREV_ENV" in "ENV TRAJ72_PUREGRID "*) ;; *) die "$PREV is not a run of this launcher (line 1 is not 'ENV TRAJ72_PUREGRID ...')" ;; esac
+  [ "$(prev_field PHYS)" = "$PHYS" ] || die "action of $PREV differs: theirs '$(prev_field PHYS)', ours '$PHYS'"
+  ALGO_PREV=$(prev_field ALGO)
+  [ -d "$PREV/ckpt" ] || die "no ckpt directory in $PREV"
+  RESUME_N=$(complete_ckpts "$PREV/hmc.log" | tail -1)
+  [ -n "$RESUME_N" ] || die "$PREV wrote no complete checkpoint"
+  PREV_LAT=$PREV/ckpt/ckpoint_lat.$RESUME_N
+  PREV_RNG=$PREV/ckpt/ckpoint_rng.$RESUME_N
+  { [ -f "$PREV_LAT" ] && [ -f "$PREV_RNG" ]; } || die "checkpoint $RESUME_N of $PREV is logged but a file is missing"
+  [ "$(stat -L -c %s "$PREV_LAT")" -ge "$LAT_MIN" ] || die "$PREV_LAT is truncated"
+  [ "$(stat -L -c %s "$PREV_RNG")" -ge "$RNG_MIN" ] || die "$PREV_RNG is truncated"
+  PREV_RNG_CSUM=$(grep -a -F 'Written BINARY RNG ' "$PREV/hmc.log" | grep -a -F "/ckpoint_rng.$RESUME_N checksum " | tail -1 | awk '{print $NF}')
+  PREV_PLAQ=$(grep -a -F "Plaquette: [ $RESUME_N ] " "$PREV/hmc.log" | head -1 | awk '{print $NF}')
+  [ "$(prev_field BIN_SHA256)" = "$BIN_SHA256" ] || warn "binary differs from the run being resumed"
+  [ "$ALGO_PREV" = "$ALGO" ] || echo "NOTE: algorithm changes at this segment: theirs '$ALGO_PREV', ours '$ALGO'"
+  [ -z "$SEED_REQ" ] || warn "HMC_SEED_OFFSET is ignored on a resume: both RNGs come from ckpoint_rng.$RESUME_N"
+  export CKPT_RESUME_TRAJ=$RESUME_N HMC_SEED_OFFSET=0
+  SEED_TAG=restored START_TAG=ckpt:$RESUME_N
+  CHAIN=$(prev_field CHAIN)
+  SEGMENT=$(( $(prev_field SEGMENT) + 1 ))
+fi
+
+# ---- 10. Run directory and checkpoints (on Lustre, inside the run dir) --------------------------
+RUN_DIR=$ROOT/runs/${DATE_TAG}_${RUN}
+[ -e "$RUN_DIR" ] && die "run directory already exists, refusing to overwrite: $RUN_DIR"
+mkdir "$RUN_DIR" || die "cannot create $RUN_DIR"
+mkdir "$RUN_DIR/ckpt" || die "cannot create $RUN_DIR/ckpt"
+LOG=$RUN_DIR/hmc.log
+if [ "$MODE" = resume ]; then
+  RESUME_LAT=$(readlink -f "$PREV_LAT")
+  ln -s "$RESUME_LAT" "$RUN_DIR/ckpt/ckpoint_lat.$RESUME_N" || die "cannot link the resume gauge file"
+  ln -s "$(readlink -f "$PREV_RNG")" "$RUN_DIR/ckpt/ckpoint_rng.$RESUME_N" || die "cannot link the resume RNG file"
+else
+  RESUME_LAT=none
+fi
+export CKPT_DIR=$RUN_DIR/ckpt CKPT_INTERVAL=1
+
+# ---- 11. Binding and the srun step --------------------------------------------------------------
+# srun binds each rank to CPT cores; memory is first-touch local. srun does not inherit the job's
+# --cpus-per-task (Slurm >= 22.05), so it is passed again.
+SRUN=(srun --mpi=pmix --nodes="$NODES" --ntasks="$NTASKS" --ntasks-per-node="$PER_NODE" --cpus-per-task="$CPT" --cpu-bind=cores --chdir="$RUN_DIR")
+PROBE='echo "host=$(hostname -s) cpus=$(taskset -cp $$ | cut -d: -f2 | tr -d " ") $(numactl --show 2>/dev/null | grep -E "^(nodebind|membind)" | tr "\n" " ")"'
+# Gate: every rank reports its host, cores and NUMA binding; a failure stops here.
+if ! timeout -k 10s 5m "${SRUN[@]}" --label bash -c "$PROBE" > "$RUN_DIR/numa_binding.raw" 2>&1; then
+  cat "$RUN_DIR/numa_binding.raw" >&2
+  die "binding probe failed: srun could not start every rank. Nothing was run (rundir $RUN_DIR)."
+fi
+sed -n -E 's/^ *([0-9]+): /\1: /p' "$RUN_DIR/numa_binding.raw" | sort -n > "$RUN_DIR/numa_binding.txt"
+[ "$(wc -l < "$RUN_DIR/numa_binding.txt")" -eq "$NTASKS" ] || die "binding probe returned $(wc -l < "$RUN_DIR/numa_binding.txt") of $NTASKS ranks"
+
+# ---- 12. Provenance: the ENV line, then the lq3 LAUNCH line ------------------------------------------
+GRID_HASH_LINE=$(strings -a "$BIN" | grep -m1 -E '^[0-9a-f]{40}: ' || true)
+GRID_SHA=${GRID_HASH_LINE:0:40}
+GRID_SHA=${GRID_SHA:-unknown}
+case "$GRID_HASH_LINE" in *uncommit*) GRID_DIRTY=yes ;; *) GRID_DIRTY=no ;; esac
+ENV_KV=(
+  "RUN=$RUN" "JOBID=$SLURM_JOB_ID" "MODE=$MODE" "CHAIN=$CHAIN" "SEGMENT=$SEGMENT"
+  "START=$START_TAG" "N_TRAJ=$N_TRAJ" "NO_METROP=$NO_METROP" "SEED=$SEED_TAG" "METROP=$METROP_TAG"
+  "BIN=$(basename "$BIN")" "BIN_SHA256=$BIN_SHA256" "GRID_SHA=$GRID_SHA" "GRID_DIRTY=$GRID_DIRTY"
+  "CKPT_RESUME_TRAJ=${CKPT_RESUME_TRAJ:-none}" "RESUME_FROM=${PREV:-none}" "RESUME_LAT=$RESUME_LAT"
+  "RESUME_RNG_CSUM=${PREV_RNG_CSUM:-none}" "RESUME_PLAQ=${PREV_PLAQ:-none}"
+  "CKPT_DIR=$CKPT_DIR" "CKPT_FS=lustre2" "CKPT_INTERVAL=$CKPT_INTERVAL"
+  "LATT=$LATT" "MPI=$G_MPI" "NODES=$NODES" "NTASKS=$NTASKS"
+  "LADDER=$HASEN_LADDER" "TAIL_LEVEL=$HASEN_TAIL_LEVEL"
+  "INTEGRATOR=$INTEGRATOR" "MDSTEPS=$MDSTEPS" "GAUGE_INNER_MULT=$GAUGE_INNER_MULT" "TRAJL=$TRAJL"
+  "MASS_LIGHT=$MASS_LIGHT" "MASS_STRANGE=$MASS_STRANGE" "CSW=$CSW" "BETA=$BETA" "U0=$U0"
+  "STOUT_RHO=$STOUT_RHO" "STOUT_NSMEAR=$STOUT_NSMEAR" "RAT=$RAT_LO/$RAT_HI/$RAT_DEGREE"
+  "RAT_BOUNDS_CHECK=$RAT_BC_TAG"
+  "TOL_DRV=$TUNE_CG_TOL_DERIV" "TOL_ACT=$TUNE_CG_TOL_ACTION" "TOL_STRANGE=$TUNE_CG_TOL_STRANGE"
+  "GRID_MG_RUNGS=${HASEN_GRID_MG_RUNGS:-none}" "GRID_MG_HEATBATH_RUNGS=${HASEN_GRID_MG_HEATBATH_RUNGS:-none}"
+  "GRID_MIXED_CG_RUNGS=${HASEN_GRID_MIXED_CG_RUNGS:-none}" "GRID_MIXED_CG_HEATBATH_RUNGS=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"
+  "STRANGE_MD_DOUBLE=${HASEN_GRID_STRANGE_MD_DOUBLE:-0}"
+  "OMP=$OMP_NUM_THREADS" "TIMEOUT_MIN=$TIMEOUT_MIN"
+  "PHYS=$PHYS" "ALGO=$ALGO" "ALGO_PREV=${ALGO_PREV:-none}"
+  "HASEN_GRID_EXTRA=\"$HASEN_GRID_EXTRA\"" "GRID_MG_ENV=\"$GRID_MG_ENV\"" "GRID_FLAGS=\"${GRID_ARGS[*]}\""
+)
+printf 'ENV TRAJ72_PUREGRID %s\n' "${ENV_KV[*]}" > "$LOG"
+{
+  printf 'GRID_HASH %s\n' "${GRID_HASH_LINE:-unknown}"
+  printf 'BIN_PATH %s\n' "$BIN"
+  sed 's/^/NUMA /' "$RUN_DIR/numa_binding.txt"
+  printf 'CMD '
+  printf '%q ' timeout -k 60s "${TIMEOUT_MIN}m" "${SRUN[@]}" "$BIN" "${GRID_ARGS[@]}"
+  printf '\n'
+  printf 'LAUNCH host=%s target=cpu launcher=srun mpi_stack=lq3-ompi418 libmpi=%s ompi="%s" nodes=%s ranks_per_node=%s cpus_per_task=%s nodelist=%s cxx="%s" cpu="%s" omp="OMP_NUM_THREADS=%s OMP_PLACES=%s OMP_PROC_BIND=%s" mca="%s" ucx="%s"\n' \
+    "$(hostname)" "$LIBMPI" "$(mpirun --version 2>&1 | head -1)" "$NODES" "$PER_NODE" "$CPT" "${SLURM_JOB_NODELIST:-?}" \
+    "$(mpicxx --version 2>&1 | head -1)" "$(lscpu | sed -n 's/^Model name: *//p' | head -1)" \
+    "$OMP_NUM_THREADS" "$OMP_PLACES" "$OMP_PROC_BIND" \
+    "$(compgen -e | grep '^OMPI_MCA_' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)" \
+    "$(compgen -e | grep '^UCX_' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)"
+} >> "$LOG"
+
+# ---- 13. Launch -----------------------------------------------------------------------------------
+echo "running $(basename "$BIN") $MODE start=$START_TAG NO_METROP=$NO_METROP N_TRAJ=$N_TRAJ on $NODES node(s) x $PER_NODE ranks x $CPT threads -> $LOG"
+timeout -k 60s "${TIMEOUT_MIN}m" "${SRUN[@]}" "$BIN" "${GRID_ARGS[@]}" >> "$LOG" 2>&1
+rc=$?
+printf 'exit=%s\n' "$rc" >> "$LOG"
+
+# ---- 14. Summary ----------------------------------------------------------------------------------
+echo "==== $RUN: exit=$rc  log: $LOG"
+[ "$rc" -eq 124 ] && echo "exit 124 = TIMEOUT_MIN ($TIMEOUT_MIN min) reached: the trajectory in flight is lost, completed ones are checkpointed"
+grep -a -E '^(ENV|LAUNCH) ' "$LOG"
+grep -a -E 'communicator of size|Current Grid git commit hash|CG tol:|Hasenbusch chain|\[Ladder\]|\[Levels\]|HMC_SEED_OFFSET=|No IMPORT_CFG|GAUGE_START|NoMetropolisUntil|STRANGE_MD_DOUBLE|\[Ckpt\]|Initial plaquette' "$LOG" | grep -a -v -E '^(ENV|CMD|LAUNCH) '
+if [ "$MODE" = resume ]; then
+  INIT_PLAQ=$(grep -a -F 'Initial plaquette = ' "$LOG" | head -1 | awk '{print $NF}')
+  printf 'continuity: previous Plaquette:[ %s ] %s, this run initial plaquette %s\n' "$RESUME_N" "${PREV_PLAQ:-n/a}" "${INIT_PLAQ:-n/a}"
+fi
+echo "---- per trajectory (wall = MD only, PRIMARY; cycle = Grid Total time) ----"
+traj_table "$LOG" 0 999999999
+echo "---- FORCES traj= (per-monomial force averages over each trajectory) ----"
+grep -a -E 'FORCES traj=' "$LOG"
+echo "---- strange bounds checks, unconverged multishifts, nan or inf ----"
+printf 'bounds checks: %s, failed: %s; unconverged multishift solves: %s; lines with nan or inf: %s\n' \
+  "$(grep -a -c -F '[RationalBoundsCheck] action=' "$LOG" || true)" "$(grep -a -c -F 'status=FAIL' "$LOG" || true)" \
+  "$(grep -a -c -F 'Not all shifts have converged' "$LOG" || true)" "$(grep -a -c -i -w -E 'nan|inf' "$LOG" || true)"
+echo "---- checkpoints written by this run ----"
+complete_ckpts "$LOG" | while read -r n; do
+  printf 'traj %s: ckpoint_lat %s B, ckpoint_rng %s B\n' "$n" "$(stat -L -c %s "$CKPT_DIR/ckpoint_lat.$n" 2>/dev/null || echo 0)" "$(stat -L -c %s "$CKPT_DIR/ckpoint_rng.$n" 2>/dev/null || echo 0)"
+done
+echo "---- failures (assert / OOM / abort) ----"
+grep -a -i -E 'assert|abort|out of memory|oom[-_ ]?kill|segmentation fault|bus error|floating point exception|FATAL|Grid : Error|srun: error' "$LOG" | grep -a -v -E '^(ENV|CMD|LAUNCH) |bounds_check_abort=' | head -60
+echo "---- next segment ----"
+echo "BIN=$BIN RUN=<next name> RESUME_FROM=$RUN_DIR [algorithm options] bash $SELF   (inside a job of the same shape)"
+exit "$rc"
