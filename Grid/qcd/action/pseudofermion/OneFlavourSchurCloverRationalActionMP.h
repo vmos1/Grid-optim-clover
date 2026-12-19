@@ -29,7 +29,8 @@
 // Inherits refresh() and S() from the base (run multishift CG in double once
 // per trajectory; keeping them full-DP avoids any accept/reject bias).
 // Overrides deriv() to use ConjugateGradientMultiShiftMixedPrec for the
-// MD force evaluation -- the dominant cost.
+// MD force evaluation -- the dominant cost -- or, with md_single_shifts set in the
+// OneFlavourSchurRationalExtras, ConjugateGradientMultiShiftSingleShifts.
 
 #include <Grid/qcd/action/pseudofermion/OneFlavourSchurCloverRationalAction.h>
 #include <Grid/qcd/action/fermion/WilsonCloverFermion.h>
@@ -131,11 +132,20 @@ class OneFlavourSchurCloverRationalActionMP
     SchurDifferentiableOperator<ImplD> Mpc(FermOp);
     SchurDifferentiableOperator<ImplF> Mpc_f(opF_);
 
-    ConjugateGradientMultiShiftMixedPrec<FermionField,
-                                         typename ImplF::FermionField>
-        msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
-    clk.lap(t_setup);
-    msCG(Mpc, PhiOdd, MPhi_k);
+    if (this->extras.md_single_shifts) {
+      // The shift fields in single precision as well; every shift returned at a double-precision
+      // true residual at or below the force tolerance, as below.
+      ConjugateGradientMultiShiftSingleShifts<FermionField, typename ImplF::FermionField>
+          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+      clk.lap(t_setup);
+      msCG(Mpc, PhiOdd, MPhi_k);
+    } else {
+      ConjugateGradientMultiShiftMixedPrec<FermionField,
+                                           typename ImplF::FermionField>
+          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+      clk.lap(t_setup);
+      msCG(Mpc, PhiOdd, MPhi_k);
+    }
     clk.lap(t_solve);
 
     dSdU = Zero();

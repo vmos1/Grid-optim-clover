@@ -55,6 +55,9 @@ struct OneFlavourSchurRationalExtras {
   int   bounds_check_freq = 0;      // 0: off; n: check at refreshes 1, 1+n, 1+2n, ...
   RealD bounds_check_tol = 1e-6;    // margin on err_action / err_md above p x Remez error (below)
   bool  bounds_check_abort = false; // false: WARNING line and continue; true: abort
+  bool  md_single_shifts = false;   // force multishift (the mixed-precision action only): false
+                                    // ConjugateGradientMultiShiftMixedPrec, true
+                                    // ConjugateGradientMultiShiftSingleShifts
 };
 
 // Run-time spectral bounds check, modelled on Grid's HighBoundCheck and
