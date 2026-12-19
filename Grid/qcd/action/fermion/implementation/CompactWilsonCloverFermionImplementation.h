@@ -181,6 +181,34 @@ void CompactWilsonCloverFermion<Impl, CloverHelpers>::MooeeInvDag(const FermionF
   MooeeInv(in, out); // blocks are hermitian
 }
 
+// out = Mooee in - sub. On a checkerboard, without fixed boundaries, one kernel
+// (CompactHelpers::MooeeSubKernel); otherwise Mooee followed by the subtraction.
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::MooeeSub(const FermionField& in, const FermionField& sub, FermionField& out) {
+  if(in.Grid()->_isCheckerBoarded && !fixedBoundaries) {
+    GRID_ASSERT(in.Checkerboard() == Odd || in.Checkerboard() == Even);
+    GRID_ASSERT(sub.Checkerboard() == in.Checkerboard());
+    out.Checkerboard() = in.Checkerboard();
+    conformable(in, out);
+    conformable(in, sub);
+    if(in.Checkerboard() == Odd) {
+      conformable(in, DiagonalOdd);
+      CompactHelpers::MooeeSubKernel(DiagonalOdd.oSites(), 1, in, sub, out, DiagonalOdd, TriangleOdd);
+    } else {
+      conformable(in, DiagonalEven);
+      CompactHelpers::MooeeSubKernel(DiagonalEven.oSites(), 1, in, sub, out, DiagonalEven, TriangleEven);
+    }
+  } else {
+    Mooee(in, out);
+    axpy(out, -1.0, sub, out);
+  }
+}
+
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::MooeeDagSub(const FermionField& in, const FermionField& sub, FermionField& out) {
+  MooeeSub(in, sub, out); // blocks are hermitian
+}
+
 template<class Impl, class CloverHelpers>
 void CompactWilsonCloverFermion<Impl, CloverHelpers>::Mdir(const FermionField& in, FermionField& out, int dir, int disp) {
   DhopDir(in, out, dir, disp);

@@ -440,8 +440,7 @@ template<class Matrix,class Field>
       _Mat.Meooe(in,tmp);
       _Mat.MooeeInv(tmp,out);
       _Mat.Meooe(out,tmp);
-      _Mat.Mooee(in,out);
-      axpy(out,-1.0,tmp,out);
+      _Mat.MooeeSub(in,tmp,out);
     }
     virtual void MpcDag   (const Field &in, Field &out){
       Field &tmp = _MpcTmp.Get(in.Grid());
@@ -449,8 +448,7 @@ template<class Matrix,class Field>
       _Mat.MeooeDag(in,tmp);
       _Mat.MooeeInvDag(tmp,out);
       _Mat.MeooeDag(out,tmp);
-      _Mat.MooeeDag(in,out);
-      axpy(out,-1.0,tmp,out);
+      _Mat.MooeeDagSub(in,tmp,out);
     }
 
     virtual SplitOperator<Field> *SplitClone(const Coordinate &mpi_split)

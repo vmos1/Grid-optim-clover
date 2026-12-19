@@ -597,6 +597,55 @@ public:
 #endif
   }
 
+  // out = (clover term) in - sub. On the device one kernel: MooeeKernel_gpu's arithmetic followed
+  // by the subtraction, so that the product is not written to memory and read back. On the host
+  // the two steps, MooeeKernel_cpu and axpy.
+  static void MooeeSubKernel(int                        Nsite,
+                             int                        Ls,
+                             const FermionField&        in,
+                             const FermionField&        sub,
+                             FermionField&              out,
+                             const CloverDiagonalField& diagonal,
+                             const CloverTriangleField& triangle) {
+#if defined(GRID_CUDA) || defined(GRID_HIP)
+    autoView(diagonal_v, diagonal, AcceleratorRead);
+    autoView(triangle_v, triangle, AcceleratorRead);
+    autoView(in_v,       in,       AcceleratorRead);
+    autoView(sub_v,      sub,      AcceleratorRead);
+    autoView(out_v,      out,      AcceleratorWrite);
+
+    typedef decltype(coalescedRead(out_v[0])) CalcSpinor;
+
+    const uint64_t NN = Nsite * Ls;
+
+    accelerator_for(ss, NN, Simd::Nsimd(), {
+      int sF = ss;
+      int sU = ss/Ls;
+      CalcSpinor res;
+      CalcSpinor in_t = in_v(sF);
+      auto diagonal_t = diagonal_v(sU);
+      auto triangle_t = triangle_v(sU);
+      for(int block=0; block<Nhs; block++) {
+        int s_start = block*Nhs;
+        for(int i=0; i<Nred; i++) {
+          int si = s_start + i/Nc, ci = i%Nc;
+          res()(si)(ci) = diagonal_t()(block)(i) * in_t()(si)(ci);
+          for(int j=0; j<Nred; j++) {
+            if (j == i) continue;
+            int sj = s_start + j/Nc, cj = j%Nc;
+            res()(si)(ci) = res()(si)(ci) + triangle_elem(triangle_t, block, i, j) * in_t()(sj)(cj);
+          };
+        };
+      };
+      CalcSpinor sub_t = sub_v(sF);
+      coalescedWrite(out_v[sF], res - sub_t);
+    });
+#else
+    MooeeKernel_cpu(Nsite, Ls, in, out, diagonal, triangle);
+    axpy(out, -1.0, sub, out);
+#endif
+  }
+
   static void Invert(const CloverDiagonalField& diagonal,
                      const CloverTriangleField& triangle,
                      CloverDiagonalField&       diagonalInv,
