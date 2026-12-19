@@ -48,8 +48,10 @@
 #                       else 8000 (--device-mem; sections 2 and 9)
 #   RAT_BOUNDS_CHECK_FREQ, RAT_BOUNDS_CHECK_TOL, RAT_BOUNDS_CHECK_ABORT  the strange
 #                       bounds check, default 10 / 1e-6 / 1 (section 5)
-#   RAT_DEGREE_MD, TUNE_CG_TOL_STRANGE_MD  pass through to the driver (its defaults:
-#                       RAT_DEGREE, TUNE_CG_TOL_STRANGE); recorded in PHYS when set
+#   RAT_DEGREE_MD       degree of the strange force's approximation, default 12 (section 5);
+#                       recorded in PHYS when it differs from the action degree
+#   TUNE_CG_TOL_STRANGE_MD  passes through to the driver (its default: TUNE_CG_TOL_STRANGE);
+#                       recorded in PHYS when set
 #   MPICH_GPU_IPC_ENABLED, MPICH_RDMA_ENABLED_CUDA  default 1; MPICH_GPU_EAGER_REGISTER_HOST_MEM,
 #                       MPICH_GPU_NO_ASYNC_MEMCPY default 0 (section 9)
 #   INTEGRATOR_VERBOSE_MEM  default 0 (off); 1 = MemoryManager::Print per force call
@@ -70,7 +72,10 @@
 #                       so a chain started with another TRAJL resumes only with that value
 #                       in DIAG_TRAJL.
 #   DIAG_RAT_LO, DIAG_RAT_HI, DIAG_RAT_DEGREE  diagnostic overrides of the strange rational
-#                       approximation (e.g. to test whether a dH floor comes from its interval).
+#                       approximation's interval and action degree, defaults 7e-4, 32, 15
+#                       (e.g. to test whether a dH floor comes from its interval). A chain made
+#                       with the earlier setting ([7e-4, 35], degree 20 for all) resumes with
+#                       DIAG_RAT_HI=35.0 DIAG_RAT_DEGREE=20 RAT_DEGREE_MD=20.
 #   DIAG_GAUGE_INNER_MULT, DIAG_STRANGE_INNER_MULT  (layout probes) override the
 #                       profile's level multipliers: nested levels run 2 x multiplier x the parent's
 #                       steps, so with MDSTEPS 6 and strange middle, DIAG_STRANGE_INNER_MULT=2 puts
@@ -299,7 +304,13 @@ export MASS_LIGHT=-0.2416                                 # must equal HASEN_LAD
 export MASS_STRANGE=-0.2050
 # STOUT: the ensemble's smearing, equal to the params.h defaults (0.125 / 1); exported to pin it.
 export STOUT_RHO=0.125 STOUT_NSMEAR=1
-export RAT_LO=${DIAG_RAT_LO:-7e-4} RAT_HI=${DIAG_RAT_HI:-35.0} RAT_DEGREE=${DIAG_RAT_DEGREE:-20}   # strange RHMC bounds, 48^3. lo 7e-4 lies below the smeared operator's lambda_min (~3e-3) and equals Chroma's lowerMin. DIAG_RAT_*: header
+# Strange RHMC, 48^3: the ensemble's own rational approximation (its Chroma input): interval
+# [7e-4, 32], degree 15 for the action and the heatbath (error 4.0e-10), degree 12 for the force
+# (error 4.6e-8). lo 7e-4 lies below the smeared operator's lambda_min (~3e-3); the largest
+# eigenvalue is about 30.5, and the bounds check below stops a run that leaves the interval.
+# DIAG_RAT_*: header. RAT_DEGREE_MD=<n> from the caller overrides the force degree.
+export RAT_LO=${DIAG_RAT_LO:-7e-4} RAT_HI=${DIAG_RAT_HI:-32} RAT_DEGREE=${DIAG_RAT_DEGREE:-15}
+export RAT_DEGREE_MD=${RAT_DEGREE_MD:-12}
 # Strange bounds check (when the binary has it, see below): every 10th refresh, tolerance 1e-6,
 # abort on FAIL. RAT_BOUNDS_CHECK_FREQ=0 turns it off, RAT_BOUNDS_CHECK_ABORT=0 only warns.
 export RAT_BOUNDS_CHECK_FREQ=${RAT_BOUNDS_CHECK_FREQ:-10} RAT_BOUNDS_CHECK_TOL=${RAT_BOUNDS_CHECK_TOL:-1e-6} RAT_BOUNDS_CHECK_ABORT=${RAT_BOUNDS_CHECK_ABORT:-1}
@@ -507,8 +518,13 @@ done
 #                               (InsertForce4D, FusedCloverForce Accumulate): 48^3 -8.2% force
 #                               time, -3.1 GB peak, with the two above on; rounding only (16^3
 #                               H and plaquette at 3e-14, 48^3 force lines identical as printed)
+#   HASEN_GRID_STRANGE_SINGLE_SHIFTS  the strange force's multishift with single-precision
+#                               shift fields (ConjugateGradientMultiShiftSingleShifts): 48^3
+#                               3.8 s against 5.3 s per solve, -4.3% trajectory time; every shift
+#                               at the same double-precision residual, agrees to solver tolerance
+#                               (dH moves by 2e-6 over a trajectory), not bitwise
 # The force-time figures above were measured one switch at a time.
-for v in HASEN_GRID_SHARE_OP_FIELDS HASEN_GRID_RELIABLE_CG HASEN_GRID_FUSED_OUTER; do
+for v in HASEN_GRID_SHARE_OP_FIELDS HASEN_GRID_RELIABLE_CG HASEN_GRID_FUSED_OUTER HASEN_GRID_STRANGE_SINGLE_SHIFTS; do
   if [ -z "${!v:-}" ] && [ "$(grep -c -a -F "$v" "$BIN" || true)" -gt 0 ]; then
     export "$v=1"
   fi
@@ -608,8 +624,12 @@ LAT_MIN=$(( V * 4 * 9 * 16 ))     # ILDG payload: 4 links x 3x3 complex x 16 B (
 RNG_MIN=$(( 104 * (V + 1) ))      # RNG_SITMO (Grid's default RNG): 13 x uint64 per site
                                   # (Lattice_rng.h RngStateCount) + the serial RNG. The
                                   # 48^3x96 ckpoint_rng is exactly this (1,104,150,632 B).
-# Physics fingerprint: a resume must continue the same action and integrator.
-PHYS="$LATT:$HASEN_LADDER:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR:$RAT_LO/$RAT_HI/$RAT_DEGREE:$INTEGRATOR:$MDSTEPS:${GAUGE_INNER_MULT:-none}:$TRAJL:${HASEN_STRANGE_LEVEL:-default}/${HASEN_STRANGE_INNER_MULT:-default}/${HASEN_TAIL_LEVEL:-none}:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE${RAT_DEGREE_MD:+:RATMD=$RAT_DEGREE_MD}${TUNE_CG_TOL_STRANGE_MD:+:TOLMD=$TUNE_CG_TOL_STRANGE_MD}$LEVEL_PHYS"
+# Physics fingerprint: a resume must continue the same action and integrator. The force degree
+# appears (RATMD) only when it differs from the action degree, so that a chain made with one
+# degree for both keeps the fingerprint it was started with.
+RATMD_PHYS=
+[ "$RAT_DEGREE_MD" = "$RAT_DEGREE" ] || RATMD_PHYS=:RATMD=$RAT_DEGREE_MD
+PHYS="$LATT:$HASEN_LADDER:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR:$RAT_LO/$RAT_HI/$RAT_DEGREE:$INTEGRATOR:$MDSTEPS:${GAUGE_INNER_MULT:-none}:$TRAJL:${HASEN_STRANGE_LEVEL:-default}/${HASEN_STRANGE_INNER_MULT:-default}/${HASEN_TAIL_LEVEL:-none}:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE$RATMD_PHYS${TUNE_CG_TOL_STRANGE_MD:+:TOLMD=$TUNE_CG_TOL_STRANGE_MD}$LEVEL_PHYS"
 
 PREV= PREV_LOG= PREV_ENV= PREV_LAT= PREV_RNG= PREV_RNG_CSUM= PREV_PLAQ= RESUME_N=
 prev_field() { printf '%s\n' "$PREV_ENV" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }

@@ -30,8 +30,10 @@
 #   GRID_EXTRA_ARGS      Grid flags appended to GRID_ARGS (section 9), e.g. --log levels
 #   RAT_BOUNDS_CHECK_FREQ, RAT_BOUNDS_CHECK_TOL, RAT_BOUNDS_CHECK_ABORT  the strange
 #                        bounds check, default 10 / 1e-6 / 1 (section 4)
-#   RAT_DEGREE_MD, TUNE_CG_TOL_STRANGE_MD  pass through to the driver (its defaults:
-#                        RAT_DEGREE, TUNE_CG_TOL_STRANGE); recorded on the ENV line
+#   RAT_DEGREE_MD        degree of the strange force's approximation, default 12; recorded on
+#                        the ENV line
+#   TUNE_CG_TOL_STRANGE_MD  passes through to the driver (its default: TUNE_CG_TOL_STRANGE);
+#                        recorded on the ENV line
 #   MPICH_GPU_IPC_ENABLED, MPICH_RDMA_ENABLED_CUDA  default 1; MPICH_GPU_EAGER_REGISTER_HOST_MEM,
 #                        MPICH_GPU_NO_ASYNC_MEMCPY default 0 (section 9)
 #   FORCES_SAMPLES       default 2 (see section 7)
@@ -182,7 +184,10 @@ export MASS_LIGHT=-0.2416                                 # must equal HASEN_LAD
 export MASS_STRANGE=-0.2050
 # STOUT: the ensemble's smearing, equal to the params.h defaults (0.125 / 1); exported to pin it.
 export STOUT_RHO=0.125 STOUT_NSMEAR=1
-export RAT_LO=7e-4 RAT_HI=35.0 RAT_DEGREE=20              # strange RHMC bounds, 48^3. lo 7e-4 lies below the smeared operator's lambda_min (~3e-3) and equals Chroma's lowerMin
+# Strange RHMC, 48^3, as traj48_puregrid.sh: the ensemble's own rational approximation, interval
+# [7e-4, 32], degree 15 for the action and the heatbath, degree 12 for the force.
+export RAT_LO=7e-4 RAT_HI=32 RAT_DEGREE=15
+export RAT_DEGREE_MD=${RAT_DEGREE_MD:-12}
 # Strange bounds check (when the binary has it, see below): every 10th refresh, tolerance 1e-6,
 # abort on FAIL. RAT_BOUNDS_CHECK_FREQ=0 turns it off, RAT_BOUNDS_CHECK_ABORT=0 only warns.
 export RAT_BOUNDS_CHECK_FREQ=${RAT_BOUNDS_CHECK_FREQ:-10} RAT_BOUNDS_CHECK_TOL=${RAT_BOUNDS_CHECK_TOL:-1e-6} RAT_BOUNDS_CHECK_ABORT=${RAT_BOUNDS_CHECK_ABORT:-1}
@@ -328,7 +333,7 @@ export TUNE_CG_TOL_STRANGE=1e-9
 # Change with FORCES_SAMPLES=<n> in the caller's environment.
 # Nothing skipped: FORCES_SKIP_STRANGE / _GAUGE are ladder-screening
 # shortcuts; here total memory and per-monomial cost are the question, and the
-# strange multishift (RAT_DEGREE=20 shifted solutions) runs while the hierarchy is alive.
+# strange multishift (RAT_DEGREE_MD shifted solutions) runs while the hierarchy is alive.
 export FORCES_ONLY=1
 export FORCES_SAMPLES=$FO_SAMPLES
 # The stiffness screen (header). Its knobs are the driver's; the plain pass
