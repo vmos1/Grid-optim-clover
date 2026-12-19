@@ -53,6 +53,16 @@ inline bool RationalForceTimersEnabled() {
   static const bool on = ImportSkipEnv("HASEN_GRID_STRANGE_TIMERS");
   return on;
 }
+// Force solver precision (HASEN_GRID_STRANGE_MD_DOUBLE=1, read once, default OFF): deriv() solves
+// the force multishift in double precision (ConjugateGradientMultiShift, the base's solver) and
+// does not refresh the single-precision operator; the force assembly after the solve is the same
+// either way. For fields on which the mixed-precision solver needs far more iterations than the
+// double one (rough fields, e.g. the first trajectories from a random start). Off: the
+// mixed-precision path, operation for operation as before.
+inline bool StrangeMdDoubleEnabled() {
+  static const bool on = ImportSkipEnv("HASEN_GRID_STRANGE_MD_DOUBLE");
+  return on;
+}
 struct RationalPhaseClock {
   bool on;
   double t;
@@ -93,7 +103,12 @@ class OneFlavourSchurCloverRationalActionMP
                                         const OneFlavourSchurRationalExtras &x =
                                             OneFlavourSchurRationalExtras())
       : Base(opD, p, x), opF_(opF), sp_rbgrid_(sp_rbgrid),
-        reliable_freq_(reliable_update_freq) {}
+        reliable_freq_(reliable_update_freq) {
+    if (StrangeMdDoubleEnabled())
+      std::cout << GridLogMessage << "OneFlavourSchurCloverRationalActionMP: "
+                << "HASEN_GRID_STRANGE_MD_DOUBLE=1, force multishift in double precision"
+                << std::endl;
+  }
 
   void deriv(const GaugeField &U, GaugeField &dSdU) override {
     auto &FermOp   = this->FermOp;
@@ -117,26 +132,35 @@ class OneFlavourSchurCloverRationalActionMP
     GuardedImportGauge(FermOp, U);
     clk.lap(t_impD);
 
-    // Refresh the single-precision operator from the RAW gauge field U.
-    // (Not FermOp.Umu, which is the internally-doubled -0.5*U storage and
-    // would get re-doubled if fed to opF_.ImportGauge.)
-    typename ImplF::GaugeField UmuF(opF_.GaugeGrid());
-    // With HASEN_GRID_FAST_LINKS on (the default) one precisionChange with a persistent workspace
-    // (hasen/fast_import.h), with =0 the per-direction PeekIndex / precisionChange / PokeIndex.
-    HasenGaugeToSingle(UmuF, U);
-    clk.lap(t_prec);
-    GuardedImportGauge(opF_, UmuF);
-    clk.lap(t_impF);
-
     SchurDifferentiableOperator<ImplD> Mpc(FermOp);
-    SchurDifferentiableOperator<ImplF> Mpc_f(opF_);
+    if (StrangeMdDoubleEnabled()) {
+      // Double-precision force solve: the single-precision operator is not used.
+      ConjugateGradientMultiShift<FermionField> msCGd(this->param.MaxIter, PowerNegHalf);
+      clk.lap(t_setup);
+      msCGd(Mpc, PhiOdd, MPhi_k);
+      clk.lap(t_solve);
+    } else {
+      // Refresh the single-precision operator from the RAW gauge field U.
+      // (Not FermOp.Umu, which is the internally-doubled -0.5*U storage and
+      // would get re-doubled if fed to opF_.ImportGauge.)
+      typename ImplF::GaugeField UmuF(opF_.GaugeGrid());
+      // With HASEN_GRID_FAST_LINKS on (the default) one precisionChange with a persistent
+      // workspace (hasen/fast_import.h), with =0 the per-direction PeekIndex / precisionChange /
+      // PokeIndex.
+      HasenGaugeToSingle(UmuF, U);
+      clk.lap(t_prec);
+      GuardedImportGauge(opF_, UmuF);
+      clk.lap(t_impF);
 
-    ConjugateGradientMultiShiftMixedPrec<FermionField,
-                                         typename ImplF::FermionField>
-        msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
-    clk.lap(t_setup);
-    msCG(Mpc, PhiOdd, MPhi_k);
-    clk.lap(t_solve);
+      SchurDifferentiableOperator<ImplF> Mpc_f(opF_);
+
+      ConjugateGradientMultiShiftMixedPrec<FermionField,
+                                           typename ImplF::FermionField>
+          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+      clk.lap(t_setup);
+      msCG(Mpc, PhiOdd, MPhi_k);
+      clk.lap(t_solve);
+    }
 
     dSdU = Zero();
     clk.lap(t_axpy);
