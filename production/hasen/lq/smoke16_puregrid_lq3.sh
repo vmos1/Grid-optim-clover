@@ -33,6 +33,12 @@
 #                       recorded in the ENV line's GRID_MG_ENV, as on Perlmutter
 #   GRID_EXTRA_ARGS     Grid flags appended verbatim (e.g. --dslash-asm), recorded in GRID_FLAGS
 #   CASE_MIN            timeout in minutes, default 10
+#   GAUGE_START         cold, tepid or hot: start from that generated field instead of the imported
+#                       configuration (IMPORT_CFG is then not set). Unset: the imported configuration
+#   NO_METROP           n: accept the first n trajectories without the Metropolis test. Grid runs
+#                       them IN ADDITION to N_TRAJ (N_TRAJ + n trajectories in all). Unset: 0
+#   RAT_BOUNDS_CHECK_FREQ  n: check the strange rational bounds at refreshes 1, 1+n, ... and print
+#                       a WARNING line on a failure (never aborts here). Unset: off
 #   WS                  workspace root (inputs/, runs/), default /lustre2/nplqcd/vayyar/grid_qcd:
 #                       this repository may be a worktree under builds/, so REPO/.. is not it
 #
@@ -72,6 +78,12 @@ G_MIN=${CASE_MIN:-10}
 [[ "$G_MPI" =~ ^[1-9]\.[1-9]\.[1-9]\.[1-9]$ ]] || die "MPI_GEOM must look like 1.1.1.4, got '$G_MPI'"
 [[ "$G_SEED" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$G_SEED'"
 [[ "$G_MIN" =~ ^[1-9][0-9]*$ ]] || die "CASE_MIN must be a positive integer, got '$G_MIN'"
+G_START=${GAUGE_START:-}
+G_NOMET=${NO_METROP:-}
+G_RATBC=${RAT_BOUNDS_CHECK_FREQ:-}
+[[ -z "$G_START" || "$G_START" =~ ^(cold|tepid|hot)$ ]] || die "GAUGE_START must be cold, tepid or hot, got '$G_START'"
+[[ -z "$G_NOMET" || "$G_NOMET" =~ ^[0-9]+$ ]] || die "NO_METROP must be a non-negative integer, got '$G_NOMET'"
+[[ -z "$G_RATBC" || "$G_RATBC" =~ ^[0-9]+$ ]] || die "RAT_BOUNDS_CHECK_FREQ must be a non-negative integer, got '$G_RATBC'"
 NTASKS=4
 IFS=. read -r M1 M2 M3 M4 <<< "$G_MPI"
 [ $((M1 * M2 * M3 * M4)) -eq "$NTASKS" ] || die "MPI_GEOM=$G_MPI needs $((M1 * M2 * M3 * M4)) ranks; this launcher runs $NTASKS"
@@ -104,7 +116,7 @@ command -v numactl >/dev/null 2>&1 || die "numactl not found on $(hostname)"
 # ---- 3. Clear every knob this run does not set (smoke16_puregrid.sh section 3) -------------------
 while read -r v; do
   unset "$v"
-done < <(compgen -e | grep -E '^(HASEN_|FORCES_|CKPT_|WCF_|INTEGRATOR_VERBOSE_MEM$|NO_METROP$|IMPORT_CFG$|N_TRAJ$)' | grep -v -E '^(HASEN_GRID_|GRID_MG_)')
+done < <(compgen -e | grep -E '^(HASEN_|FORCES_|CKPT_|WCF_|INTEGRATOR_VERBOSE_MEM$|NO_METROP$|IMPORT_CFG$|N_TRAJ$|GAUGE_START$|RAT_BOUNDS_CHECK_)' | grep -v -E '^(HASEN_GRID_|GRID_MG_)')
 # Production speed-ups ON unless the caller sets VAR=0 (smoke16_puregrid.sh section 3). Each has
 # a CPU code path (source audit); the names are the GPU launcher's, unchanged.
 for v in HASEN_GRID_FUSED_CLOVER_FORCE HASEN_GRID_DEVICE_CB HASEN_GRID_BATCH_SMEAR HASEN_GRID_IMPORT_SKIP HASEN_GRID_SHARE_FIELDSTRENGTH HASEN_GRID_GPU_CLOVER_INV HASEN_GRID_CLOVER_STENCIL; do
@@ -125,8 +137,16 @@ done < <(compgen -e | grep '^HASEN_GRID_')
 
 # ---- 4. Physics: the 16^3x48 cl3 recipe (smoke16_puregrid.sh section 4) --------------------------
 export LATT=16.16.16.48
-export IMPORT_CFG=$ROOT/inputs/cl3_16_48_b6p1_m0p2450_a_cfg_11100.lime   # sha256 62c5c61e...
-[ -f "$IMPORT_CFG" ] || die "starting configuration not found: $IMPORT_CFG"
+if [ -n "$G_START" ]; then
+  # A generated start field: the driver reads GAUGE_START only when IMPORT_CFG is unset.
+  export GAUGE_START=$G_START
+  grep -q -a -F GAUGE_START "$BIN" || die "$BIN predates GAUGE_START"
+  START_TAG=$G_START
+else
+  export IMPORT_CFG=$ROOT/inputs/cl3_16_48_b6p1_m0p2450_a_cfg_11100.lime   # sha256 62c5c61e...
+  [ -f "$IMPORT_CFG" ] || die "starting configuration not found: $IMPORT_CFG"
+  START_TAG=import
+fi
 export BETA=6.1
 export CSW=1.24930970916466
 export U0=0.832605301399891          # the driver's own default 1.0 is tree level, wrong here
@@ -149,6 +169,13 @@ export HMC_SEED_OFFSET=$G_SEED
 export TUNE_CG_TOL_DERIV=1e-11
 export TUNE_CG_TOL_ACTION=1e-12
 export TUNE_CG_TOL_STRANGE=1e-9
+[ -z "$G_NOMET" ] || export NO_METROP=$G_NOMET
+RAT_BC_TAG=off
+if [ -n "$G_RATBC" ]; then
+  grep -q -a -F RAT_BOUNDS_CHECK_FREQ "$BIN" || die "$BIN predates the strange bounds check"
+  export RAT_BOUNDS_CHECK_FREQ=$G_RATBC RAT_BOUNDS_CHECK_TOL=1e-6 RAT_BOUNDS_CHECK_ABORT=0
+  RAT_BC_TAG=$RAT_BOUNDS_CHECK_FREQ/$RAT_BOUNDS_CHECK_TOL/$RAT_BOUNDS_CHECK_ABORT
+fi
 
 # ---- 7. MG geometry check (mode 1's forces48_lq.sh section 6) -------------------------------------
 # The multigrid's levels are the lattice / GRID_MG_BLOCK (driver default 4.4.4.4) and that /
@@ -211,19 +238,23 @@ GRID_SHA=${GRID_HASH_LINE:0:40}
 GRID_SHA=${GRID_SHA:-unknown}
 case "$GRID_HASH_LINE" in *uncommit*) GRID_DIRTY=yes ;; *) GRID_DIRTY=no ;; esac
 MG_ENV=$(compgen -e | grep -E '^(GRID_MG_|HASEN_GRID_|STRANGE_EVEN$)' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)
-printf 'ENV SMOKE16_PUREGRID RUN=%s JOBID=%s BIN=%s BIN_SHA256=%s GRID_SHA=%s GRID_DIRTY=%s LATT=%s MPI=%s NTASKS=%s IMPORT_CFG=%s SEED=%s N_TRAJ=%s MDSTEPS=%s TRAJL=%s INTEGRATOR=%s GAUGE_INNER_MULT=%s LADDER=%s TAIL_LEVEL=%s MASS_LIGHT=%s MASS_STRANGE=%s CSW=%s BETA=%s U0=%s STOUT_RHO=%s STOUT_NSMEAR=%s RAT=%s/%s/%s TOL_DRV=%s TOL_ACT=%s TOL_STRANGE=%s METROP=on MPICH_IPC=%s MPICH_RDMA=%s GRID_MG_RUNGS=%s GRID_MG_HB=%s GRID_MIXED=%s GRID_MIXED_HB=%s GRID_MG_ENV="%s" GRID_FLAGS="%s" STRANGE_LEVEL=%s STRANGE_INNER_MULT=%s STRANGE_RUNGS=%s LEVEL_LIGHT=%s LEVEL_STRANGE=%s LEVEL_TAIL=%s LEVEL_GAUGE=%s LEVEL_MULT=%s CKPT_DIR=%s CKPT_RESUME_TRAJ=%s\n' \
+# METROP: "on" when every trajectory takes the Metropolis test, else the count accepted untested.
+METROP_TAG=on
+[ "${G_NOMET:-0}" -eq 0 ] || METROP_TAG=off_first_$G_NOMET
+printf 'ENV SMOKE16_PUREGRID RUN=%s JOBID=%s BIN=%s BIN_SHA256=%s GRID_SHA=%s GRID_DIRTY=%s LATT=%s MPI=%s NTASKS=%s IMPORT_CFG=%s SEED=%s N_TRAJ=%s MDSTEPS=%s TRAJL=%s INTEGRATOR=%s GAUGE_INNER_MULT=%s LADDER=%s TAIL_LEVEL=%s MASS_LIGHT=%s MASS_STRANGE=%s CSW=%s BETA=%s U0=%s STOUT_RHO=%s STOUT_NSMEAR=%s RAT=%s/%s/%s TOL_DRV=%s TOL_ACT=%s TOL_STRANGE=%s METROP=%s MPICH_IPC=%s MPICH_RDMA=%s GRID_MG_RUNGS=%s GRID_MG_HB=%s GRID_MIXED=%s GRID_MIXED_HB=%s GRID_MG_ENV="%s" GRID_FLAGS="%s" STRANGE_LEVEL=%s STRANGE_INNER_MULT=%s STRANGE_RUNGS=%s LEVEL_LIGHT=%s LEVEL_STRANGE=%s LEVEL_TAIL=%s LEVEL_GAUGE=%s LEVEL_MULT=%s CKPT_DIR=%s CKPT_RESUME_TRAJ=%s\n' \
   "$RUN" "$SLURM_JOB_ID" "$(basename "$BIN")" "$BIN_SHA256" "$GRID_SHA" "$GRID_DIRTY" \
-  "$LATT" "$G_MPI" "$NTASKS" "$(basename "$IMPORT_CFG")" "$HMC_SEED_OFFSET" "$N_TRAJ" \
+  "$LATT" "$G_MPI" "$NTASKS" "$(basename "${IMPORT_CFG:-none}")" "$HMC_SEED_OFFSET" "$N_TRAJ" \
   "$MDSTEPS" "$TRAJL" "$INTEGRATOR" "$GAUGE_INNER_MULT" "$HASEN_LADDER" "$HASEN_TAIL_LEVEL" \
   "$MASS_LIGHT" "$MASS_STRANGE" "$CSW" "$BETA" "$U0" "$STOUT_RHO" "$STOUT_NSMEAR" \
   "$RAT_LO" "$RAT_HI" "$RAT_DEGREE" "$TUNE_CG_TOL_DERIV" "$TUNE_CG_TOL_ACTION" \
-  "$TUNE_CG_TOL_STRANGE" na na \
+  "$TUNE_CG_TOL_STRANGE" "$METROP_TAG" na na \
   "${HASEN_GRID_MG_RUNGS:-none}" "${HASEN_GRID_MG_HEATBATH_RUNGS:-none}" \
   "${HASEN_GRID_MIXED_CG_RUNGS:-none}" "${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}" \
   "$MG_ENV" "${GRID_ARGS[*]}" default default none none none none none none none none > "$LOG"
 {
   printf 'GRID_HASH %s\n' "${GRID_HASH_LINE:-unknown}"
   printf 'BIN_PATH %s\n' "$BIN"
+  printf 'START gauge=%s no_metrop=%s rat_bounds_check=%s\n' "$START_TAG" "${G_NOMET:-0}" "$RAT_BC_TAG"
   sed 's/^/NUMA /' "$RUN_DIR/numa_binding.txt"
   printf 'CMD '
   printf '%q ' timeout -k 60s "${G_MIN}m" "${SRUN[@]}" "$BIN" "${GRID_ARGS[@]}"
@@ -244,8 +275,10 @@ printf 'exit=%s\n' "$rc" >> "$LOG"
 
 # ---- 13. Summary (smoke16_puregrid.sh section 13) ---------------------------------------------------
 echo "==== $RUN: exit=$rc  log: $LOG"
-grep -a -E '^(ENV|NUMA|LAUNCH) ' "$LOG"
-grep -a -E 'communicator of size|Current Grid git commit hash|Initial plaquette|CG tol:|Hasenbusch chain|\[Ladder\]|\[Levels\]|Integrator: ' "$LOG" | grep -a -v -E '^(ENV|CMD|LAUNCH) '
+grep -a -E '^(ENV|START|NUMA|LAUNCH) ' "$LOG"
+grep -a -E 'communicator of size|Current Grid git commit hash|No IMPORT_CFG|GAUGE_START|NoMetropolisUntil|Initial plaquette|CG tol:|Hasenbusch chain|\[Ladder\]|\[Levels\]|Integrator: ' "$LOG" | grep -a -v -E '^(ENV|START|CMD|LAUNCH) '
+grep -a -F '[RationalBoundsCheck]' "$LOG"
+echo "lines with nan or inf: $(grep -a -c -i -w -E 'nan|inf' "$LOG" || true)"
 grep -a -E '\[0\]\[[0-9]+\] Force average' "$LOG" | head -6
 grep -a -E 'Total H before trajectory|Total H after trajectory|exp\(-dH\)|Metropolis_test|Total time for trajectory|Plaquette: \[|FORCES traj=' "$LOG"
 echo "log: $LOG"
