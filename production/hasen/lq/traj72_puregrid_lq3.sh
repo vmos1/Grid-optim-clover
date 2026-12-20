@@ -20,7 +20,10 @@
 #   BIN=<binary> RUN=<name> GAUGE_START=hot [options] bash traj72_puregrid_lq3.sh
 #   BIN=<binary> RUN=<name> RESUME_FROM=<run dir> [options] bash traj72_puregrid_lq3.sh
 # Options, read before the scrub:
-#   N_TRAJ           trajectories WITH the Metropolis test, default 1
+#   N_TRAJ           trajectories WITH the Metropolis test, default 1. Or auto (resume only, with
+#                    NO_METROP=0 and the algorithm of the run being resumed): as many as that
+#                    run's trajectory times project to finish within TIMEOUT_MIN less 1 h, so the
+#                    run ends on its own instead of losing a trajectory to the time limit (9b)
 #   NO_METROP        trajectories WITHOUT the test, run first and in addition to N_TRAJ, default 0.
 #                    Grid's NoMetropolisUntil: they are always accepted. At most 5 per chain:
 #                    a fresh start may skip the test for up to 5, a resume from checkpoint n for
@@ -125,7 +128,7 @@ G_RBC_FREQ=${RAT_BOUNDS_CHECK_FREQ:-10}
 G_RBC_ABORT=${RAT_BOUNDS_CHECK_ABORT:-1}
 G_MPI=${MPI_GEOM:-3.2.2.4}
 TIMEOUT_MIN=${TIMEOUT_MIN:-210}
-[[ "$G_NTRAJ" =~ ^[1-9][0-9]*$ ]] || die "N_TRAJ must be a positive integer, got '$G_NTRAJ'"
+[[ "$G_NTRAJ" =~ ^([1-9][0-9]*|auto)$ ]] || die "N_TRAJ must be a positive integer or auto, got '$G_NTRAJ'"
 [[ "$G_NOMET" =~ ^[0-9]+$ ]] || die "NO_METROP must be a non-negative integer, got '$G_NOMET'"
 [ -z "$SEED_REQ" ] || [[ "$SEED_REQ" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$SEED_REQ'"
 [ -z "$RESUME_TRAJ_REQ" ] || [[ "$RESUME_TRAJ_REQ" =~ ^[0-9]+$ ]] || die "RESUME_TRAJ must be a non-negative integer, got '$RESUME_TRAJ_REQ'"
@@ -205,7 +208,6 @@ export MDSTEPS=$G_MDSTEPS
 export RAT_LO=$G_RAT_LO RAT_HI=$G_RAT_HI RAT_DEGREE=$G_RAT_DEG
 export RAT_BOUNDS_CHECK_FREQ=$G_RBC_FREQ RAT_BOUNDS_CHECK_TOL=1e-6 RAT_BOUNDS_CHECK_ABORT=$G_RBC_ABORT
 RAT_BC_TAG=$RAT_BOUNDS_CHECK_FREQ/$RAT_BOUNDS_CHECK_TOL/$RAT_BOUNDS_CHECK_ABORT
-export N_TRAJ=$G_NTRAJ
 export NO_METROP=$G_NOMET
 METROP_TAG=on
 [ "$G_NOMET" -eq 0 ] || METROP_TAG=off_first_$G_NOMET
@@ -340,6 +342,40 @@ NOMET_LEFT=$(( MAX_NO_METROP - ${RESUME_N:-0} ))
 [ "$NOMET_LEFT" -ge 0 ] || NOMET_LEFT=0
 [ "$G_NOMET" -le "$NOMET_LEFT" ] || die "NO_METROP=$G_NOMET: at most $MAX_NO_METROP trajectories of a chain may skip the Metropolis test, $NOMET_LEFT left from ${START_TAG:-this start}"
 
+# ---- 9b. N_TRAJ=auto: as many trajectories as fit in TIMEOUT_MIN ---------------------------------
+# Sized from the log of the run being resumed: its start-up (binary start to the first trajectory),
+# its last trajectory's cycle time, the largest rise between consecutive cycles among its last four
+# (cycles grow while the field thermalizes; a rejection repeats the same field and cost), and the
+# mean gap between cycles (plaquette and checkpoint). Trajectory j of this run is projected at
+# last + j * rise + gap; N is the largest count whose projected total leaves AUTO_MARGIN_S unused.
+AUTO_MARGIN_S=3600
+NTRAJ_PLAN=fixed
+if [ "$G_NTRAJ" = auto ]; then
+  [ "$MODE" = resume ] || die "N_TRAJ=auto sizes the run from the one it resumes: give N_TRAJ for a fresh start"
+  [ "$G_NOMET" -eq 0 ] || die "N_TRAJ=auto counts tested trajectories only: give N_TRAJ with NO_METROP=$G_NOMET"
+  [ "$ALGO_PREV" = "$ALGO" ] || die "N_TRAJ=auto: the algorithm changes at this segment, so the trajectory times of $PREV do not apply: give N_TRAJ"
+  AUTO_BUDGET=$(( TIMEOUT_MIN * 60 - AUTO_MARGIN_S ))
+  PLAN=$(awk -v budget="$AUTO_BUDGET" '
+    /Total time for trajectory \(s\): / { n++; t[n] = $5; c[n] = $NF }
+    END {
+      if (n < 1) exit 1
+      start = t[1] - c[1]
+      gap = 60
+      if (n >= 2) { s = 0; for (k = 2; k <= n; k++) s += t[k] - t[k - 1] - c[k]; gap = s / (n - 1) }
+      rise = 0
+      k0 = n - 2; if (k0 < 2) k0 = 2
+      for (k = k0; k <= n; k++) if (c[k] - c[k - 1] > rise) rise = c[k] - c[k - 1]
+      tot = start; N = 0
+      while (tot + c[n] + (N + 1) * rise + gap <= budget) { N++; tot += c[n] + N * rise + gap }
+      printf "%d %.0f %.0f %.0f %.0f %.0f %d\n", N, tot, start, c[n], rise, gap, n
+    }' "$PREV/hmc.log") || die "N_TRAJ=auto: $PREV/hmc.log has no completed trajectory"
+  read -r G_NTRAJ AUTO_TOT AUTO_START AUTO_LAST AUTO_RISE AUTO_GAP AUTO_N <<< "$PLAN"
+  [ "$G_NTRAJ" -ge 1 ] || die "N_TRAJ=auto: one trajectory (~$(( AUTO_LAST + AUTO_RISE + AUTO_GAP )) s after a $AUTO_START s start-up) does not fit in TIMEOUT_MIN=$TIMEOUT_MIN less the $AUTO_MARGIN_S s margin"
+  NTRAJ_PLAN=auto:${AUTO_TOT}s/$(( TIMEOUT_MIN * 60 ))s
+  echo "N_TRAJ=auto -> $G_NTRAJ, from the $AUTO_N trajectories of $PREV: start-up $AUTO_START s, last cycle $AUTO_LAST s, rise $AUTO_RISE s per trajectory, gap $AUTO_GAP s; projected $AUTO_TOT s of $(( TIMEOUT_MIN * 60 )) s (margin $AUTO_MARGIN_S s)"
+fi
+export N_TRAJ=$G_NTRAJ
+
 # ---- 10. Run directory and checkpoints (on Lustre, inside the run dir) --------------------------
 RUN_DIR=$ROOT/runs/${DATE_TAG}_${RUN}
 [ -e "$RUN_DIR" ] && die "run directory already exists, refusing to overwrite: $RUN_DIR"
@@ -375,7 +411,7 @@ GRID_SHA=${GRID_SHA:-unknown}
 case "$GRID_HASH_LINE" in *uncommit*) GRID_DIRTY=yes ;; *) GRID_DIRTY=no ;; esac
 ENV_KV=(
   "RUN=$RUN" "JOBID=$SLURM_JOB_ID" "MODE=$MODE" "CHAIN=$CHAIN" "SEGMENT=$SEGMENT"
-  "START=$START_TAG" "N_TRAJ=$N_TRAJ" "NO_METROP=$NO_METROP" "SEED=$SEED_TAG" "METROP=$METROP_TAG"
+  "START=$START_TAG" "N_TRAJ=$N_TRAJ" "N_TRAJ_PLAN=$NTRAJ_PLAN" "NO_METROP=$NO_METROP" "SEED=$SEED_TAG" "METROP=$METROP_TAG"
   "BIN=$(basename "$BIN")" "BIN_SHA256=$BIN_SHA256" "GRID_SHA=$GRID_SHA" "GRID_DIRTY=$GRID_DIRTY"
   "CKPT_RESUME_TRAJ=${CKPT_RESUME_TRAJ:-none}" "RESUME_FROM=${PREV:-none}" "RESUME_LAT=$RESUME_LAT"
   "RESUME_RNG_CSUM=${PREV_RNG_CSUM:-none}" "RESUME_PLAQ=${PREV_PLAQ:-none}"

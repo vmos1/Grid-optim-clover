@@ -25,10 +25,13 @@
 #                     ~500x the iterations on rough fields), the strange rational on [7e-4, 100]
 #                     checked at every refresh without aborting (a disordered field's largest
 #                     eigenvalue reaches ~35, the top of the 48^3 range).
-#   therm             the next segments: the Metropolis test on every trajectory (NO_METROP=0;
-#                     N_TRAJ=500, so the time limit or N_TRAJ set at submission ends the run),
-#                     MDSTEPS=12, CG on every rung, strange force in double, the rational on
-#                     [7e-4, 100] checked at every refresh, aborting on a failure.
+#   therm             the next segments: the Metropolis test on every trajectory (NO_METROP=0),
+#                     N_TRAJ=auto (a resume runs as many trajectories as the resumed run's times
+#                     project to finish an hour before TIMEOUT_MIN, then exits 0; a fresh start
+#                     or a changed algorithm needs N_TRAJ at submission), MDSTEPS=12, CG on every
+#                     rung, strange force in double, the rational on [7e-4, 100] checked at every
+#                     refresh, aborting on a failure. Chain segments with --dependency=afterok:
+#                     the next starts when this one finishes its N_TRAJ, and waits on a failure.
 #   none              the launcher's defaults only (Metropolis on every trajectory, MDSTEPS 16,
 #                     rational [7e-4, 35] checked every 10th refresh with abort, CG on every rung);
 #                     the caller sets the rest.
@@ -55,7 +58,7 @@ lscpu | grep -E "^(Model name|Socket|Core|NUMA node)"
 case $PHASE in
   warmup) CASE_ENV=(NO_METROP=5 N_TRAJ=1 MDSTEPS=8 RAT_LO=7e-4 RAT_HI=100 RAT_BOUNDS_CHECK_FREQ=1
                     RAT_BOUNDS_CHECK_ABORT=0 HASEN_GRID_STRANGE_MD_DOUBLE=1) ;;
-  therm)  CASE_ENV=(NO_METROP=0 N_TRAJ=500 MDSTEPS=12 RAT_LO=7e-4 RAT_HI=100 RAT_BOUNDS_CHECK_FREQ=1
+  therm)  CASE_ENV=(NO_METROP=0 N_TRAJ=auto MDSTEPS=12 RAT_LO=7e-4 RAT_HI=100 RAT_BOUNDS_CHECK_FREQ=1
                     RAT_BOUNDS_CHECK_ABORT=1 HASEN_GRID_STRANGE_MD_DOUBLE=1) ;;
   none)   CASE_ENV=() ;;
   *)      echo "unknown PHASE '$PHASE' (warmup therm none)"; exit 2 ;;
