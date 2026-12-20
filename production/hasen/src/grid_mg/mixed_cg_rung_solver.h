@@ -27,8 +27,16 @@
 // fingerprint (gauge_fingerprint.h) of the last U any MixedPrecCGRungSolver imported into it
 // and of opF's doubled links right after that import; the import is skipped only if the new U
 // matches AND opF's links are still the ones that import produced (the second test catches
-// every importer outside the registry). A duplicate import of the same U is harmless anyway;
-// the skip only saves the fp32 clover rebuild. Cost of the test: two trace-sum reductions.
+// every importer outside the registry) AND no other operator has written opF's shared links or
+// clover off-diagonal since opF's last import (SharedFieldsCurrentFor, fast_import.h). The third
+// test matters with HASEN_GRID_SHARE_OP_FIELDS=1: there the links are one store for several
+// fp32 operators, but each keeps its own mass-dependent clover diagonal and inverse. After a
+// rejected trajectory U returns to the field of the previous refresh, another operator's import
+// can put exactly that field's links back into the shared store, and the first two tests then
+// pass although opF's diagonal is still the one an outside importer (the tail's MP deriv) built
+// from the rejected field. With sharing off the third test is always true. A duplicate import
+// of the same U is harmless anyway; the skip only saves the fp32 clover rebuild. Cost of the
+// test: two trace-sum reductions.
 //
 // Reliable-update route (driver switch HASEN_GRID_RELIABLE_CG=1, reliable_delta > 0 here and in
 // the driver's MixedPrecCGWrapper for the tail): the same (Mpc^dag Mpc)^-1 solve as ONE fp32 CG
@@ -135,7 +143,10 @@ class MixedPrecCGRungSolver : public RungSolverBase {
     const GaugeFingerprint fpU = GaugeTraceFingerprint(U);
     std::map<const void *, Stamp> &reg = Registry();
     auto it = reg.find(&opF_);
-    if (it != reg.end() && it->second.gauge == fpU &&
+    // SharedFieldsCurrentFor: with shared operator fields another operator can rewrite opF's
+    // links with exactly the stamped field while opF's own mass-dependent clover diagonal still
+    // holds a different one, so matching links alone do not prove opF is current.
+    if (it != reg.end() && it->second.gauge == fpU && SharedFieldsCurrentFor(opF_) &&
         GaugeTraceFingerprint(opF_.Umu) == it->second.links) {
       ++skips_;
       return;
