@@ -33,7 +33,7 @@ set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
 TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3}
 LAUNCH=$TREE_DIR/production/hasen/lq/smoke16_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-99bebeb4_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/dev/fork-5cd611be_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 EXTRA=${GRID_EXTRA_ARGS---dslash-asm}
 

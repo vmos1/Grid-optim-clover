@@ -164,15 +164,50 @@ export RAT_BOUNDS_CHECK_FREQ=10 RAT_BOUNDS_CHECK_TOL=1e-6 RAT_BOUNDS_CHECK_ABORT
 RAT_BC_TAG=$RAT_BOUNDS_CHECK_FREQ/$RAT_BOUNDS_CHECK_TOL/$RAT_BOUNDS_CHECK_ABORT
 grep -q -a -F RAT_BOUNDS_CHECK_FREQ "$BIN" || die "$BIN predates the strange bounds check"
 
-# ---- 5. Baseline ladder and integrator (traj48_puregrid.sh section 6, LADDER_PROFILE=baseG) -----
-LADDER_PROFILE=baseG
-export HASEN_LADDER=-0.2416,-0.2400,-0.2320,-0.2180,-0.1870
-export HASEN_TAIL_LEVEL=inner
-export MDSTEPS=12
+# ---- 5. Ladder and integrator (traj48_puregrid.sh section 6) ------------------------------------
+# LADDER_PROFILE=baseG (default): the production baseline. LADDER_PROFILE=custom: the
+# CUSTOM_LEVEL_* family of traj48_puregrid.sh only (CUSTOM_LADDER, CUSTOM_MDSTEPS,
+# CUSTOM_LEVEL_LIGHT/STRANGE/TAIL/GAUGE, optional CUSTOM_LEVEL_MULT_1/2/3), e.g. W170L12:
+#   CUSTOM_LADDER=-0.2416,-0.2400,-0.2320,-0.1700,0.1000 CUSTOM_MDSTEPS=12 CUSTOM_LEVEL_LIGHT=0
+#   CUSTOM_LEVEL_STRANGE=0 CUSTOM_LEVEL_TAIL=1 CUSTOM_LEVEL_GAUGE=2 CUSTOM_LEVEL_MULT_1=1
+#   CUSTOM_LEVEL_MULT_2=1
+# The legacy custom knobs (CUSTOM_TAIL_LEVEL, CUSTOM_STRANGE_*) are not ported. baseG's PHYS
+# fingerprint is unchanged, so baseG chains stay resumable.
+LADDER_PROFILE=${LADDER_PROFILE:-baseG}
 export INTEGRATOR=ForceGradient
-export GAUGE_INNER_MULT=2
 export TRAJL=1.0
-LEVEL_MULT_TAG=none
+case "$LADDER_PROFILE" in
+  baseG)
+    [ -z "${CUSTOM_LADDER:-}${CUSTOM_MDSTEPS:-}${CUSTOM_LEVEL_LIGHT:-}${CUSTOM_LEVEL_STRANGE:-}${CUSTOM_LEVEL_TAIL:-}${CUSTOM_LEVEL_GAUGE:-}" ] || die "CUSTOM_* needs LADDER_PROFILE=custom"
+    export HASEN_LADDER=-0.2416,-0.2400,-0.2320,-0.2180,-0.1870
+    export HASEN_TAIL_LEVEL=inner
+    export MDSTEPS=12
+    export GAUGE_INNER_MULT=2
+    LEVEL_MULT_TAG=none
+    LEVEL_PHYS=
+    ;;
+  custom)
+    [ -z "${CUSTOM_TAIL_LEVEL:-}${CUSTOM_STRANGE_LEVEL:-}${CUSTOM_STRANGE_INNER_MULT:-}${CUSTOM_STRANGE_RUNGS:-}" ] || die "lq3 launcher: only the CUSTOM_LEVEL_* family is ported, not CUSTOM_TAIL_LEVEL / CUSTOM_STRANGE_*"
+    [ -n "${CUSTOM_LADDER:-}" ] || die "LADDER_PROFILE=custom needs CUSTOM_LADDER (masses light->heavy, the last is the tail)"
+    [[ "${CUSTOM_MDSTEPS:-}" =~ ^[1-9][0-9]*$ ]] || die "LADDER_PROFILE=custom needs CUSTOM_MDSTEPS (positive integer), got '${CUSTOM_MDSTEPS:-}'"
+    grep -q -a -F HASEN_LEVEL_LIGHT "$BIN" || die "$BIN does not contain HASEN_LEVEL_LIGHT: it would silently ignore CUSTOM_LEVEL_*"
+    export HASEN_LADDER=$CUSTOM_LADDER MDSTEPS=$CUSTOM_MDSTEPS
+    for g in LIGHT STRANGE TAIL GAUGE; do
+      v=CUSTOM_LEVEL_$g
+      [[ "${!v:-}" =~ ^[0-3]$ ]] || die "$v must be 0..3 (all four of CUSTOM_LEVEL_LIGHT/STRANGE/TAIL/GAUGE are required), got '${!v:-}'"
+      export "HASEN_LEVEL_$g=${!v}"
+    done
+    for l in 1 2 3; do
+      v=CUSTOM_LEVEL_MULT_$l
+      [ -z "${!v:-}" ] || [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, got '${!v}'"
+      [ -z "${!v:-}" ] || export "HASEN_LEVEL_MULT_$l=${!v}"
+    done
+    unset HASEN_TAIL_LEVEL GAUGE_INNER_MULT
+    LEVEL_MULT_TAG=${HASEN_LEVEL_MULT_1:-1},${HASEN_LEVEL_MULT_2:-1},${HASEN_LEVEL_MULT_3:-1}
+    LEVEL_PHYS=:LVL=$HASEN_LEVEL_LIGHT/$HASEN_LEVEL_STRANGE/$HASEN_LEVEL_TAIL/$HASEN_LEVEL_GAUGE/$LEVEL_MULT_TAG
+    ;;
+  *) die "LADDER_PROFILE must be baseG or custom on lq3, got $LADDER_PROFILE" ;;
+esac
 
 # ---- 6. Trajectories and tolerances (section 7) -------------------------------------------------
 export N_TRAJ=$G_NTRAJ
@@ -261,7 +296,7 @@ V=1
 for x in ${LATT//./ }; do V=$(( V * x )); done
 LAT_MIN=$(( V * 4 * 9 * 16 ))        # ILDG payload, IEEE64BIG
 RNG_MIN=$(( 104 * (V + 1) ))         # RNG_SITMO state + the serial RNG
-PHYS="$LATT:$HASEN_LADDER:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR:$RAT_LO/$RAT_HI/$RAT_DEGREE:$INTEGRATOR:$MDSTEPS:$GAUGE_INNER_MULT:$TRAJL:default/default/$HASEN_TAIL_LEVEL:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE"
+PHYS="$LATT:$HASEN_LADDER:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR:$RAT_LO/$RAT_HI/$RAT_DEGREE:$INTEGRATOR:$MDSTEPS:${GAUGE_INNER_MULT:-none}:$TRAJL:default/default/${HASEN_TAIL_LEVEL:-none}:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE$LEVEL_PHYS"
 PREV= PREV_ENV= PREV_LAT= PREV_RNG= PREV_RNG_CSUM= PREV_PLAQ= RESUME_N=
 prev_field() { printf '%s\n' "$PREV_ENV" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
 if [ -z "$RESUME_FROM" ]; then
@@ -338,9 +373,9 @@ ENV_KV=(
   "CKPT_DIR=$CKPT_DIR" "CKPT_FS=lustre2" "CKPT_INTERVAL=$CKPT_INTERVAL" "SMEARED_CKPT=no"
   "LATT=$LATT" "MPI=$G_MPI" "NODES=$NODES" "NTASKS=$NTASKS"
   "LADDER=$HASEN_LADDER" "STRANGE_LEVEL=default" "STRANGE_INNER_MULT=default"
-  "TAIL_LEVEL=$HASEN_TAIL_LEVEL" "STRANGE_RUNGS=none" "LADDER_PROFILE=$LADDER_PROFILE"
-  "INTEGRATOR=$INTEGRATOR" "MDSTEPS=$MDSTEPS" "GAUGE_INNER_MULT=$GAUGE_INNER_MULT"
-  "LEVEL_LIGHT=none" "LEVEL_STRANGE=none" "LEVEL_TAIL=none" "LEVEL_GAUGE=none" "LEVEL_MULT=$LEVEL_MULT_TAG"
+  "TAIL_LEVEL=${HASEN_TAIL_LEVEL:-none}" "STRANGE_RUNGS=none" "LADDER_PROFILE=$LADDER_PROFILE"
+  "INTEGRATOR=$INTEGRATOR" "MDSTEPS=$MDSTEPS" "GAUGE_INNER_MULT=${GAUGE_INNER_MULT:-none}"
+  "LEVEL_LIGHT=${HASEN_LEVEL_LIGHT:-none}" "LEVEL_STRANGE=${HASEN_LEVEL_STRANGE:-none}" "LEVEL_TAIL=${HASEN_LEVEL_TAIL:-none}" "LEVEL_GAUGE=${HASEN_LEVEL_GAUGE:-none}" "LEVEL_MULT=$LEVEL_MULT_TAG"
   "TRAJL=$TRAJL" "MASS_LIGHT=$MASS_LIGHT" "MASS_STRANGE=$MASS_STRANGE" "CSW=$CSW" "BETA=$BETA" "U0=$U0"
   "STOUT_RHO=$STOUT_RHO" "STOUT_NSMEAR=$STOUT_NSMEAR" "RAT=$RAT_LO/$RAT_HI/$RAT_DEGREE"
   "RAT_DEGREE_MD=$RAT_DEGREE" "TOL_STRANGE_MD=$TUNE_CG_TOL_STRANGE" "RAT_BOUNDS_CHECK=$RAT_BC_TAG"

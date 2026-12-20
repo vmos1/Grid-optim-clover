@@ -43,9 +43,38 @@ set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
 TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3}
 LAUNCH=$TREE_DIR/production/hasen/lq/traj48_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-99bebeb4_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/dev/fork-5cd611be_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 ROUTES=${ROUTES:-lq3}
+# NTRAJ (default 1), TMIN (launcher timeout in minutes, default 180; keep it under --time) and
+# NAME (run name, default lq3_gate48_fork${TAG}) turn the gate into a chain from cfg_2000, e.g.
+#   sbatch --time=13:00:00 --export=ALL,NTRAJ=10,TMIN=750,NAME=lq3_chain48_fork <this file>
+NTRAJ=${NTRAJ:-1}
+TMIN=${TMIN:-180}
+NAME=${NAME:-lq3_gate48_fork${TAG}}
+# SETUP: baseline (default, the baseline ladder) or w170l12 (the 48^3 production setup: ladder
+# -0.2416, -0.2400, -0.2320, -0.1700 / tail +0.1000, light+strange 12 / tail 24 / gauge 48, as
+# Perlmutter's W170L12 runs of the same tag). w170l12 keeps
+# the candidate's solver crossover (multigrid on rungs 0-2, below -0.226; mixed-precision CG on
+# rung 3), i.e. the launcher's routes, with lq3's CPU multigrid blocks and --dslash-asm.
+# Other layouts: override on the sbatch line, e.g. 4 nodes as
+#   sbatch --nodes=4 --ntasks-per-node=12 --cpus-per-task=5 ...  (still --mpi 3.2.2.4, 48 ranks)
+SETUP=${SETUP:-baseline}
+# FROM: run dir of an earlier run of this file to continue from its last complete checkpoint
+# (the launcher's RESUME_FROM; same SETUP and the same 48 ranks; the seed is then ignored, both
+# RNGs come from the checkpoint). Default: a fresh start from cfg_2000.
+FROM=${FROM:-}
+# FROM_RUN: the same by run name (NAME of the earlier run), resolved at job start to the one
+# runs/<date>_<name> folder, so a chained segment can be submitted before the folder's date is
+# known. Refused if no folder or more than one matches.
+FROM_RUN=${FROM_RUN:-}
+if [ -n "$FROM_RUN" ]; then
+  [ -z "$FROM" ] || { echo "give FROM or FROM_RUN, not both"; exit 2; }
+  mapfile -t _m < <(compgen -G "$ROOT/runs/*_${FROM_RUN}" || true)
+  [ "${#_m[@]}" -eq 1 ] || { echo "FROM_RUN=$FROM_RUN matches ${#_m[@]} folders: ${_m[*]:-none}"; exit 2; }
+  FROM=${_m[0]}
+  echo "FROM_RUN=$FROM_RUN -> $FROM"
+fi
 
 echo "=== job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}, $(date), BIN=${BIN} ROUTES=${ROUTES} LAUNCH=${LAUNCH}"
 lscpu | grep -E "^(Model name|Socket|Core|NUMA node)"
@@ -61,12 +90,25 @@ case $ROUTES in
   perlmutter) CASE_ENV=() ;;
   *)          echo "unknown ROUTES '$ROUTES' (lq3 perlmutter)"; exit 2 ;;
 esac
+case $SETUP in
+  baseline) ;;
+  w170l12)  [ "$ROUTES" = lq3 ] || { echo "SETUP=w170l12 needs ROUTES=lq3"; exit 2; }
+            CASE_ENV=(GRID_EXTRA_ARGS=--dslash-asm
+                      GRID_MG_BLOCK=4.6.6.4 GRID_MG_BLOCK2=2.2.2.3 GRID_MG_SUBSPACE_MAXITER=20
+                      LADDER_PROFILE=custom CUSTOM_LADDER=-0.2416,-0.2400,-0.2320,-0.1700,0.1000
+                      CUSTOM_MDSTEPS=12 CUSTOM_LEVEL_LIGHT=0 CUSTOM_LEVEL_STRANGE=0
+                      CUSTOM_LEVEL_TAIL=1 CUSTOM_LEVEL_GAUGE=2
+                      CUSTOM_LEVEL_MULT_1=1 CUSTOM_LEVEL_MULT_2=1) ;;
+  *)        echo "unknown SETUP '$SETUP' (baseline w170l12)"; exit 2 ;;
+esac
 
 echo
 echo "---- case ${ROUTES}: ${CASE_ENV[*]:-launcher defaults} ($(date +%T))"
 t0=$SECONDS
-env WS="$ROOT" BIN="$BIN" RUN="lq3_gate48_fork${TAG}" N_TRAJ=1 HMC_SEED_OFFSET=300 MPI_GEOM=3.2.2.4 TIMEOUT_MIN=180 \
-  "${CASE_ENV[@]}" \
+RESUME_ENV=()
+[ -z "$FROM" ] || RESUME_ENV=(RESUME_FROM="$FROM")
+env WS="$ROOT" BIN="$BIN" RUN="$NAME" N_TRAJ="$NTRAJ" HMC_SEED_OFFSET=300 MPI_GEOM=3.2.2.4 TIMEOUT_MIN="$TMIN" \
+  "${RESUME_ENV[@]}" "${CASE_ENV[@]}" \
   bash "$LAUNCH"
 rc=$?
 echo "case ${ROUTES}: exit=${rc}  $((SECONDS - t0)) s"
