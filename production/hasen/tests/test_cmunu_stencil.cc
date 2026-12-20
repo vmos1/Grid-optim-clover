@@ -16,6 +16,10 @@
 //      PaddedCell exchange per field + site-local kernels; max |diff| and rel per force_mu.
 //   5. padded_stout.h: PaddedSmearedConfiguration vs the stock
 //      SmearedConfiguration, smeared links and smeared_force of a random force, 1 and 2 levels.
+//   5b. padded_stout.h's site kernels (StoutSiteExp, StoutSiteLambda) against the Lattice
+//      statements of exponentiate_iQ and set_iLambda, one STOUTSTAGE line per statement: on a
+//      CUDA build every line should read max_abs_diff=0. Diagnostic lines; they say which
+//      statement parts from the Lattice code when check 5 is not exact.
 //   6. Grid's maxLocalNorm2 (a device maximum per outer site) vs a host site-by-site loop.
 // Expect max |diff| = 0 for both stages (bit-identical; stage 2 through its Opaque barriers).
 // PASS needs stage 1 exact, |ref| > 0, no NaN, stage 2 within 1e-14 relative on every force_mu
@@ -129,6 +133,180 @@ void field_diff(const F &a, const F &ref, double &maxabs, double &rel)
 }
 
 const int sigma_idx[4][4] = {{-1, 0, 1, 2}, {0, -1, 3, 4}, {1, 3, -1, 5}, {2, 4, 5, -1}};
+
+// The complex fields of Smear_Stout::set_uw and set_fj, one per Lattice statement that
+// StoutSiteExp (padded_stout.h) reproduces, in the order the statements run.
+#define STOUT_STAGES(F) \
+  F(c0) F(c1) F(tmp) F(c0max) F(theta) F(u) F(w) F(xi0) F(u2) F(w2) F(cosw) F(emiu) F(e2iu) F(f0) F(f1) F(f2)
+#define STOUT_STAGE_MEMBER(n) LatticeComplex n;
+#define STOUT_STAGE_INIT(n) n(g),
+#define STOUT_STAGE_VIEW(n) autoView(n##_v, S.n, AcceleratorWriteDiscard);
+#define STOUT_STAGE_WRITE(n) coalescedWrite(n##_v[ss], v.n);
+struct StoutStageFields {
+  STOUT_STAGES(STOUT_STAGE_MEMBER)
+  GLF iQ2, e_iQ;
+  explicit StoutStageFields(GridBase *g) : STOUT_STAGES(STOUT_STAGE_INIT) iQ2(g), e_iQ(g) {}
+};
+
+// StoutSiteExp on every site of iQ, every stage written to a field.
+void stout_site_stages(const GLF &iQ, StoutStageFields &S)
+{
+  GridBase *grid = iQ.Grid();
+  const StoutSiteScalars sc;
+  autoView(q_v, iQ, AcceleratorRead);
+  autoView(q2_v, S.iQ2, AcceleratorWriteDiscard);
+  autoView(e_v, S.e_iQ, AcceleratorWriteDiscard);
+  STOUT_STAGES(STOUT_STAGE_VIEW)
+  accelerator_for(ss, grid->oSites(), (size_t)grid->Nsimd(), {
+    typedef decltype(coalescedRead(q_v[0])) LM;
+    typedef decltype(trace(LM())) SC;
+    LM unity;
+    SC one;
+    StoutSiteUnits(sc, unity, one);
+    const LM q = coalescedRead(q_v[ss]);
+    StoutSiteValues<LM, SC> v;
+    StoutSiteExp(sc, unity, one, q, v);
+    coalescedWrite(q2_v[ss], v.iQ2);
+    coalescedWrite(e_v[ss], v.e_iQ);
+    STOUT_STAGES(STOUT_STAGE_WRITE)
+  });
+}
+
+// The fields of SmearedConfiguration::set_iLambda, one per Lattice statement that
+// StoutSiteLambda reproduces, and the SigmaK statement of AnalyticSmearedForce after it.
+#define STOUT_LSTAGES_C(F) \
+  F(xi1) F(r01) F(r11) F(r21) F(r02) F(r12) F(r22) F(fden) F(b10) F(b11) F(b12) F(b20) F(b21) F(b22) F(tr1) F(tr2)
+#define STOUT_LSTAGES_M(F) F(B1) F(B2) F(USigmap) F(QUS) F(USQ) F(iGamma)
+#define STOUT_LSTAGE_MEMBER_M(n) GLF n;
+#define STOUT_LSTAGE_VIEW(n) autoView(n##_v, L.n, AcceleratorWriteDiscard);
+#define STOUT_LSTAGE_WRITE(n) coalescedWrite(n##_v[ss], s.n);
+struct StoutLambdaFields {
+  STOUT_LSTAGES_C(STOUT_STAGE_MEMBER)
+  STOUT_LSTAGES_M(STOUT_LSTAGE_MEMBER_M)
+  GLF iLambda, SigmaK;
+  explicit StoutLambdaFields(GridBase *g)
+      : STOUT_LSTAGES_C(STOUT_STAGE_INIT) STOUT_LSTAGES_M(STOUT_STAGE_INIT) iLambda(g), SigmaK(g) {}
+};
+
+// StoutSiteExp, StoutSiteLambda and the SigmaK statement on every site, as
+// PaddedSmearedConfiguration::ForceLocalSite runs them, every stage written to a field.
+void stout_site_lambda(const GLF &iQ, const GLF &Sigmap, const GLF &GaugeK, const GLF &Cmu, StoutLambdaFields &L)
+{
+  GridBase *grid = iQ.Grid();
+  const StoutSiteScalars sc;
+  autoView(q_v, iQ, AcceleratorRead);
+  autoView(p_v, Sigmap, AcceleratorRead);
+  autoView(g_v, GaugeK, AcceleratorRead);
+  autoView(c_v, Cmu, AcceleratorRead);
+  autoView(l_v, L.iLambda, AcceleratorWriteDiscard);
+  autoView(k_v, L.SigmaK, AcceleratorWriteDiscard);
+  STOUT_LSTAGES_C(STOUT_LSTAGE_VIEW)
+  STOUT_LSTAGES_M(STOUT_LSTAGE_VIEW)
+  accelerator_for(ss, grid->oSites(), (size_t)grid->Nsimd(), {
+    typedef decltype(coalescedRead(q_v[0])) LM;
+    typedef decltype(trace(LM())) SC;
+    LM unity;
+    SC one;
+    StoutSiteUnits(sc, unity, one);
+    const LM q = coalescedRead(q_v[ss]);
+    const LM Sp = coalescedRead(p_v[ss]);
+    const LM Umu = coalescedRead(g_v[ss]);
+    const LM C = coalescedRead(c_v[ss]);
+    StoutSiteValues<LM, SC> v;
+    StoutSiteExp(sc, unity, one, q, v);
+    StoutSiteLambdaValues<LM, SC> s;
+    LM iL;
+    StoutSiteLambda(sc, unity, one, q, Sp, Umu, v, s, iL);
+    const LM Cdag = StoutSiteAdj(C);
+    const LM t = StoutSiteSigma(Sp, v.e_iQ, Cdag, iL);
+    coalescedWrite(l_v[ss], iL);
+    coalescedWrite(k_v[ss], t);
+    STOUT_LSTAGES_C(STOUT_LSTAGE_WRITE)
+    STOUT_LSTAGES_M(STOUT_LSTAGE_WRITE)
+  });
+}
+
+// The same stages by the Lattice statements of set_iLambda, from the Lattice stages E of the
+// exponential of the same iQ.
+void stout_lattice_lambda(const Smear_Stout<PeriodicGimplR> &Stout, const GLF &iQ, const GLF &Sigmap,
+                          const GLF &GaugeK, const GLF &Cmu, const StoutStageFields &E, StoutLambdaFields &L)
+{
+  GridBase *grid = iQ.Grid();
+  GLF unity(grid);
+  unity = 1.0;
+  LatticeComplex LatticeUnitComplex(grid);
+  LatticeUnitComplex = 1.0;
+  const LatticeComplex &u = E.u, &w = E.w, &f0 = E.f0, &f1 = E.f1, &f2 = E.f2;
+  const GLF &iQ2 = E.iQ2;
+  LatticeComplex xi0(grid), u2(grid), w2(grid), cosw(grid), emiu(grid), e2iu(grid);
+  xi0 = Stout.func_xi0(w);
+  L.xi1 = Stout.func_xi1(w);
+  const LatticeComplex &xi1 = L.xi1;
+  u2 = u * u;
+  w2 = w * w;
+  cosw = cos(w);
+  emiu = cos(u) - timesI(sin(u));
+  e2iu = cos(2.0 * u) + timesI(sin(2.0 * u));
+  L.r01 = (2.0 * u + timesI(2.0 * (u2 - w2))) * e2iu +
+          emiu * ((16.0 * u * cosw + 2.0 * u * (3.0 * u2 + w2) * xi0) +
+                  timesI(-8.0 * u2 * cosw + 2.0 * (9.0 * u2 + w2) * xi0));
+  L.r11 = (2.0 * LatticeUnitComplex + timesI(4.0 * u)) * e2iu +
+          emiu * ((-2.0 * cosw + (3.0 * u2 - w2) * xi0) + timesI((2.0 * u * cosw + 6.0 * u * xi0)));
+  L.r21 = 2.0 * timesI(e2iu) + emiu * (-3.0 * u * xi0 + timesI(cosw - 3.0 * xi0));
+  L.r02 = -2.0 * e2iu + emiu * (-8.0 * u2 * xi0 + timesI(2.0 * u * (cosw + xi0 + 3.0 * u2 * xi1)));
+  L.r12 = emiu * (2.0 * u * xi0 + timesI(-cosw - xi0 + 3.0 * u2 * xi1));
+  L.r22 = emiu * (xi0 - timesI(3.0 * u * xi1));
+  L.fden = LatticeUnitComplex / (2.0 * (9.0 * u2 - w2) * (9.0 * u2 - w2));
+  L.b10 = 2.0 * u * L.r01 + (3.0 * u2 - w2) * L.r02 - (30.0 * u2 + 2.0 * w2) * f0;
+  L.b11 = 2.0 * u * L.r11 + (3.0 * u2 - w2) * L.r12 - (30.0 * u2 + 2.0 * w2) * f1;
+  L.b12 = 2.0 * u * L.r21 + (3.0 * u2 - w2) * L.r22 - (30.0 * u2 + 2.0 * w2) * f2;
+  L.b20 = L.r01 - (3.0 * u) * L.r02 - (24.0 * u) * f0;
+  L.b21 = L.r11 - (3.0 * u) * L.r12 - (24.0 * u) * f1;
+  L.b22 = L.r21 - (3.0 * u) * L.r22 - (24.0 * u) * f2;
+  L.b10 *= L.fden;
+  L.b11 *= L.fden;
+  L.b12 *= L.fden;
+  L.b20 *= L.fden;
+  L.b21 *= L.fden;
+  L.b22 *= L.fden;
+  L.B1 = L.b10 * unity + timesMinusI(L.b11) * iQ - L.b12 * iQ2;
+  L.B2 = L.b20 * unity + timesMinusI(L.b21) * iQ - L.b22 * iQ2;
+  L.USigmap = GaugeK * Sigmap;
+  L.tr1 = trace(L.USigmap * L.B1);
+  L.tr2 = trace(L.USigmap * L.B2);
+  L.QUS = iQ * L.USigmap;
+  L.USQ = L.USigmap * iQ;
+  L.iGamma = L.tr1 * iQ - timesI(L.tr2) * iQ2 + timesI(f1) * L.USigmap + f2 * L.QUS + f2 * L.USQ;
+  L.iLambda = Ta(L.iGamma);
+  GLF t = Sigmap * E.e_iQ + adj(Cmu) * L.iLambda;
+  L.SigmaK = t;
+}
+
+// The same stages by the Lattice statements of Smear_Stout::exponentiate_iQ, set_uw and set_fj.
+void stout_lattice_stages(const Smear_Stout<PeriodicGimplR> &Stout, const GLF &iQ, StoutStageFields &S)
+{
+  GridBase *grid = iQ.Grid();
+  Complex one_over_three = 1.0 / 3.0;
+  Complex one_over_two = 1.0 / 2.0;
+  GLF iQ3(grid);
+  S.iQ2 = iQ * iQ;
+  iQ3 = iQ * S.iQ2;
+  S.c0 = -imag(trace(iQ3)) * one_over_three;
+  S.c1 = -real(trace(S.iQ2)) * one_over_two;
+  S.tmp = S.c1 * one_over_three;
+  S.c0max = 2.0 * pow(S.tmp, 1.5);
+  S.theta = acos(S.c0 / S.c0max) * one_over_three;
+  S.u = sqrt(S.tmp) * cos(S.theta);
+  S.w = sqrt(S.c1) * sin(S.theta);
+  S.xi0 = Stout.func_xi0(S.w);
+  S.u2 = S.u * S.u;
+  S.w2 = S.w * S.w;
+  S.cosw = cos(S.w);
+  S.emiu = cos(S.u) - timesI(sin(S.u));
+  S.e2iu = cos(2.0 * S.u) + timesI(sin(2.0 * S.u));
+  Stout.set_fj(S.f0, S.f1, S.f2, S.u, S.w);
+  Stout.exponentiate_iQ(S.e_iQ, iQ);
+}
 
 // The callers' loop (fused_clover_force.h FinishLinks / log-det deriv_gpu) for one Cmunu flavour.
 template <class CmunuFn>
@@ -378,6 +556,52 @@ int main(int argc, char **argv)
                   << (mad_f == 0.0 ? " (exact)" : "") << " t_smear_stock_s=" << t_ss / 1e6 / reps
                   << " t_smear_padded_s=" << t_sp / 1e6 / reps << " t_pullback_stock_s=" << t_fs / 1e6 / reps
                   << " t_pullback_padded_s=" << t_fp / 1e6 / reps << std::endl;
+    }
+
+    // ---- 5b. the stout exponential stage by stage: StoutSiteExp vs the Lattice statements ----
+    // iQ = Ta(C_0 adj(U_0)) of this gauge field, as the smearing forms it. One line per stage,
+    // in the order the statements run: the first stage that is not exact is where the site
+    // kernel and the Lattice code part. Diagnostic lines; section 5 decides PASS.
+    {
+      Smear_Stout<PeriodicGimplR> Stout(0.125);
+      LatticeGaugeField C(&Grid_);
+      Stout.BaseSmear(C, Umu);
+      GLF Cmu = peekLorentz(C, 0), U0 = peekLorentz(Umu, 0), iQ(&Grid_);
+      iQ = Ta(Cmu * adj(U0));
+      StoutStageFields site(&Grid_), latt(&Grid_);
+      stout_site_stages(iQ, site);
+      stout_lattice_stages(Stout, iQ, latt);
+      double mad, rel;
+      field_diff(site.iQ2, latt.iQ2, mad, rel);
+      if (boss) std::cout << "STOUTSTAGE iQ2 max_abs_diff=" << mad << " rel=" << rel << std::endl;
+#define STOUT_STAGE_REPORT(n) \
+  field_diff(site.n, latt.n, mad, rel); \
+  if (boss) std::cout << "STOUTSTAGE " #n " max_abs_diff=" << mad << " rel=" << rel << std::endl;
+      STOUT_STAGES(STOUT_STAGE_REPORT)
+#undef STOUT_STAGE_REPORT
+      field_diff(site.e_iQ, latt.e_iQ, mad, rel);
+      if (boss) std::cout << "STOUTSTAGE e_iQ max_abs_diff=" << mad << " rel=" << rel << std::endl;
+
+      // set_iLambda and the SigmaK statement for the same iQ and a random Sigma' field.
+      GLF Sigmap(&Grid_);
+      gaussian(pRNG, Sigmap);
+      StoutLambdaFields lsite(&Grid_), llatt(&Grid_);
+      stout_site_lambda(iQ, Sigmap, U0, Cmu, lsite);
+      stout_lattice_lambda(Stout, iQ, Sigmap, U0, Cmu, latt, llatt);
+#define STOUT_LSTAGE_REPORT(n) \
+  field_diff(lsite.n, llatt.n, mad, rel); \
+  if (boss) std::cout << "STOUTSTAGE " #n " max_abs_diff=" << mad << " rel=" << rel << std::endl;
+      STOUT_LSTAGES_C(STOUT_LSTAGE_REPORT)
+      STOUT_LSTAGES_M(STOUT_LSTAGE_REPORT)
+      STOUT_LSTAGE_REPORT(iLambda)
+      STOUT_LSTAGE_REPORT(SigmaK)
+#undef STOUT_LSTAGE_REPORT
+      // The Lattice statements above are a copy of set_iLambda: the copy against the original.
+      SmearedConfiguration<PeriodicGimplR> Sm(&Grid_, 1, Stout);
+      GLF iL(&Grid_), eQ(&Grid_);
+      Sm.set_iLambda(iL, eQ, iQ, Sigmap, U0);
+      field_diff(llatt.iLambda, iL, mad, rel);
+      if (boss) std::cout << "STOUTSTAGE copy_vs_set_iLambda max_abs_diff=" << mad << " rel=" << rel << std::endl;
     }
 
     // ---- 6. maxLocalNorm2 (device maximum per outer site) vs a host site-by-site loop ----
