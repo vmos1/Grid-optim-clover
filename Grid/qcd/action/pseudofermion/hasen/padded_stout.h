@@ -45,10 +45,13 @@
 //   * Every PeekIndex / PokeIndex of these routines is a coalesced copy (padded_helpers.h).
 //   * The debug-only plaquette that fill_smearedSet computes on every smearing is computed only
 //     when GridLogDebug is active (as get_U does): nothing else reads it.
-// What does not change: the site-local stout algebra (Ta, exponentiate_iQ, set_iLambda, the
-// SigmaK assembly, the outer U^dag F and U Sigma products, projectForce) is the stock Lattice
-// code, statement by statement, on the same Lattices; the log lines ("Smearing in", " Gauge
-// Configuration: Smeared Force chain rule took") are the stock ones.
+//   * The site-local stout algebra of each direction (Ta, exponentiate_iQ, set_iLambda, the
+//     SigmaK assembly) runs as one kernel per smearing and one per pullback, with no temporary
+//     fields (StoutSiteExp, StoutSiteLambda below), unless HASEN_GRID_STOUT_SITE_KERNELS=0
+//     (default on): then it is the stock Lattice code, statement by statement.
+// What does not change: the outer U^dag F and U Sigma products and projectForce are the stock
+// Lattice code on the same Lattices; the log lines ("Smearing in", " Gauge Configuration:
+// Smeared Force chain rule took") are the stock ones.
 //
 // Numerics: designed to be BIT-IDENTICAL to the stock chain on CUDA (HasenOpaque is a PTX
 // barrier there and compiles to nothing elsewhere; see padded_helpers.h);
@@ -68,7 +71,8 @@
 // Memory: persistent only the stencil table (21 points x 16 B per padded outer site) and
 // Face_exchange's static face buffers for the GaugeField type. Transient per pullback: padded U,
 // padded iLambda, padded SigmaK, C, SigmaK, iLambda, in place of the stock path's link-field
-// temporaries and Cshift buffers.
+// temporaries and Cshift buffers; with the site kernels off, also the link and complex fields
+// of the stock exponentiate_iQ and set_iLambda.
 #include <Grid/Grid.h>
 #include <Grid/qcd/action/pseudofermion/hasen/padded_helpers.h>
 
@@ -287,6 +291,247 @@ class PaddedStoutKernels {
   }
 };
 
+// ---- the site-local stout algebra as one kernel per call ----
+// Smear_Stout::exponentiate_iQ (with set_uw, set_fj) and SmearedConfiguration::set_iLambda are
+// written as Lattice statements: each statement is one kernel over the lattice and each named
+// field, function result and closure one device allocation (about 35 per direction for the
+// exponential, about 70 for iLambda). The two functions below evaluate the same statements for
+// one site and one direction on the scalar objects a lattice expression evaluates on, so a caller
+// runs the whole per-direction body in one kernel with no temporary fields.
+//
+// Numerics: every value the Lattice code stores to a field (a named field, the result of adj,
+// real, imag, pow, a function's returned field, an expression closed into a field) is a variable
+// here, and a statement reads every occurrence of an operand through HasenOpaque (STOUT_LD
+// below), so the compiler sees each statement as it does in a kernel of its own. A statement is copied operand
+// for operand in the stock association. real, imag and pow, which the Lattice code applies per
+// SIMD lane with Grid's functors, use the same functors. The scalars come in a struct captured
+// by the kernel (run-time values on the device, as the scalars inside a lattice expression
+// are), and the unit fields are built from them per thread. Statements set_iLambda repeats from
+// set_fj (xi0, u2, w2, cos w, the two phases) are evaluated once: the same operands give the
+// same values.
+inline bool PaddedStoutSiteKernelsEnabled()
+{
+  static const bool on = HasenDefaultOnSwitch("HASEN_GRID_STOUT_SITE_KERNELS");  // default on
+  return on;
+}
+
+struct StoutSiteScalars {
+  Complex third = 1.0 / 3.0, half = 1.0 / 2.0;
+  RealD one = 1.0;
+  RealD p15 = 1.5;
+  RealD c2 = 2.0, c3 = 3.0, c4 = 4.0, c6 = 6.0, c8 = 8.0, c9 = 9.0, c16 = 16.0, c24 = 24.0, c30 = 30.0;
+  RealD m2 = -2.0, m3 = -3.0, m8 = -8.0;
+};
+
+// Lattice real(), imag() and pow() act per SIMD lane through Grid's functors. On the innermost
+// element of a site object: the same functor for a scalar (a device thread holds one lane), the
+// SIMD function for a SIMD word (a host thread holds them all).
+template <class S>
+accelerator_inline S StoutLaneReal(const S &z) { return RealFunctor<S>()(z); }
+template <class S, class V>
+accelerator_inline Grid_simd<S, V> StoutLaneReal(const Grid_simd<S, V> &z) { return real(z); }
+template <class S>
+accelerator_inline S StoutLaneImag(const S &z) { return ImagFunctor<S>()(z); }
+template <class S, class V>
+accelerator_inline Grid_simd<S, V> StoutLaneImag(const Grid_simd<S, V> &z) { return imag(z); }
+template <class S>
+accelerator_inline S StoutLanePow(const S &z, RealD y) { return PowRealFunctor<S>(y)(z); }
+template <class S, class V>
+accelerator_inline Grid_simd<S, V> StoutLanePow(const Grid_simd<S, V> &z, RealD y) { return pow(z, y); }
+
+// What exponentiate_iQ leaves for its caller and for set_iLambda. LM is the object a kernel
+// thread holds of one GaugeLinkField site, SC that of one LatticeComplex site.
+template <class LM, class SC>
+struct StoutSiteValues {
+  LM iQ2, e_iQ;
+  SC u, w, f0, f1, f2, xi0, u2, w2, cosw, emiu, e2iu;
+  SC c0, c1, tmp, c0max, theta;  // set_uw's fields, kept for the stage-by-stage test
+};
+
+// The Lattice code's "unity = 1.0" fields as the objects of one kernel thread.
+template <class LM, class SC>
+accelerator_inline void StoutSiteUnits(const StoutSiteScalars &K, LM &unity, SC &one)
+{
+  zeroit(unity);
+  for (int c = 0; c < Nc; c++) unity()()(c, c) = K.one;
+  unity = HasenOpaque(unity);
+  zeroit(one);
+  one()()() = K.one;
+  one = HasenOpaque(one);
+}
+
+// A statement of the Lattice code reads each operand from its field, and an operand that appears
+// twice is read twice: the two reads go through two views, which the compiler cannot tell are
+// the same field. STOUT_LD is one such read, the stored value through HasenOpaque. With one per
+// operand occurrence nothing is shared or combined between two statements or two occurrences
+// (a product of a matrix with itself is compiled as a product of two matrices, as it is in the
+// Lattice code).
+#define STOUT_LD(stored) HasenOpaque(stored)
+// The Lattice code compiles each statement as a kernel of its own. STOUT_STMT gives a statement a
+// function of its own, never inlined into the kernel that calls it: which of Grid's tensor
+// functions the compiler inlines into a statement, and so which multiplies and adds it fuses,
+// depends on the size of the function around it, and inside one large kernel the same statement
+// does not always come out as it does alone.
+template <class F>
+accelerator __attribute__((noinline)) auto StoutStatement(const F &f) -> decltype(f())
+{
+  return f();
+}
+#define STOUT_STMT(expr) StoutStatement([&]() { return (expr); })
+// The operands most statements read.
+#define LD_u STOUT_LD(v.u)
+#define LD_w STOUT_LD(v.w)
+#define LD_u2 STOUT_LD(v.u2)
+#define LD_w2 STOUT_LD(v.w2)
+#define LD_cosw STOUT_LD(v.cosw)
+#define LD_emiu STOUT_LD(v.emiu)
+#define LD_e2iu STOUT_LD(v.e2iu)
+#define LD_xi0 STOUT_LD(v.xi0)
+
+// The statements of the callers around exponentiate_iQ and set_iLambda, each a function of its
+// own for the same reason: adj(a); Ta(c a); a b; sp e + cd il.
+template <class LM>
+accelerator __attribute__((noinline)) LM StoutSiteAdj(const LM &a)
+{
+  return adj(STOUT_LD(a));
+}
+template <class LM>
+accelerator __attribute__((noinline)) LM StoutSiteTaProduct(const LM &c, const LM &a)
+{
+  return Ta(STOUT_LD(c) * STOUT_LD(a));
+}
+template <class LM>
+accelerator __attribute__((noinline)) LM StoutSiteProduct(const LM &a, const LM &b)
+{
+  return STOUT_LD(a) * STOUT_LD(b);
+}
+template <class LM>
+accelerator __attribute__((noinline)) LM StoutSiteSigma(const LM &sp, const LM &e, const LM &cd, const LM &il)
+{
+  return STOUT_LD(sp) * STOUT_LD(e) + STOUT_LD(cd) * STOUT_LD(il);
+}
+
+// exponentiate_iQ(e_iQ, iQ): v.e_iQ = exp(iQ) for the anti-Hermitian traceless iQ.
+template <class LM, class SC>
+accelerator_inline void StoutSiteExp(const StoutSiteScalars &K, const LM &unity, const SC &one, const LM &iQ,
+                                     StoutSiteValues<LM, SC> &v)
+{
+  v.iQ2 = STOUT_STMT(STOUT_LD(iQ) * STOUT_LD(iQ));
+  const LM iQ3 = STOUT_STMT(STOUT_LD(iQ) * STOUT_LD(v.iQ2));
+
+  // set_uw(u, w, iQ2, iQ3)
+  const SC tr3 = STOUT_STMT(trace(STOUT_LD(iQ3)));
+  SC im3 = STOUT_LD(tr3);
+  im3()()() = StoutLaneImag(im3()()());                 // imag(trace(iQ3))
+  v.c0 = STOUT_STMT(-STOUT_LD(im3) * K.third);
+  const SC tr2 = STOUT_STMT(trace(STOUT_LD(v.iQ2)));
+  SC re2 = STOUT_LD(tr2);
+  re2()()() = StoutLaneReal(re2()()());                 // real(trace(iQ2))
+  v.c1 = STOUT_STMT(-STOUT_LD(re2) * K.half);
+  v.tmp = STOUT_STMT(STOUT_LD(v.c1) * K.third);
+  SC pw = STOUT_LD(v.tmp);
+  pw()()() = StoutLanePow(pw()()(), K.p15);             // pow(tmp, 1.5)
+  v.c0max = STOUT_STMT(K.c2 * STOUT_LD(pw));
+  v.theta = STOUT_STMT(acos(STOUT_LD(v.c0) / STOUT_LD(v.c0max)) * K.third);
+  v.u = STOUT_STMT(sqrt(STOUT_LD(v.tmp)) * cos(STOUT_LD(v.theta)));
+  v.w = STOUT_STMT(sqrt(STOUT_LD(v.c1)) * sin(STOUT_LD(v.theta)));
+
+  // set_fj(f0, f1, f2, u, w)
+  v.xi0 = STOUT_STMT(sin(LD_w) / LD_w);                 // func_xi0(w)
+  v.u2 = STOUT_STMT(LD_u * LD_u);
+  v.w2 = STOUT_STMT(LD_w * LD_w);
+  v.cosw = STOUT_STMT(cos(LD_w));
+  const SC ixi0 = STOUT_STMT(timesI(LD_xi0));
+  v.emiu = STOUT_STMT(cos(LD_u) - timesI(sin(LD_u)));
+  v.e2iu = STOUT_STMT(cos(K.c2 * LD_u) + timesI(sin(K.c2 * LD_u)));
+  const SC h0 = STOUT_STMT(LD_e2iu * (LD_u2 - LD_w2) +
+                           LD_emiu * ((K.c8 * LD_u2 * LD_cosw) + (K.c2 * LD_u * (K.c3 * LD_u2 + LD_w2) * STOUT_LD(ixi0))));
+  const SC h1 = STOUT_STMT(LD_e2iu * (K.c2 * LD_u) -
+                           LD_emiu * ((K.c2 * LD_u * LD_cosw) - (K.c3 * LD_u2 - LD_w2) * STOUT_LD(ixi0)));
+  const SC h2 = STOUT_STMT(LD_e2iu - LD_emiu * (LD_cosw + (K.c3 * LD_u) * STOUT_LD(ixi0)));
+  const SC fden = STOUT_STMT(STOUT_LD(one) / (K.c9 * LD_u2 - LD_w2));
+  v.f0 = STOUT_STMT(STOUT_LD(h0) * STOUT_LD(fden));
+  v.f1 = STOUT_STMT(STOUT_LD(h1) * STOUT_LD(fden));
+  v.f2 = STOUT_STMT(STOUT_LD(h2) * STOUT_LD(fden));
+
+  v.e_iQ = STOUT_STMT(STOUT_LD(v.f0) * STOUT_LD(unity) + timesMinusI(STOUT_LD(v.f1)) * STOUT_LD(iQ) -
+                      STOUT_LD(v.f2) * STOUT_LD(v.iQ2));
+}
+
+// The fields of set_iLambda, one per Lattice statement (b1j, b2j after their "*= fden").
+template <class LM, class SC>
+struct StoutSiteLambdaValues {
+  SC xi1, r01, r11, r21, r02, r12, r22, fden, b10, b11, b12, b20, b21, b22, tr1, tr2;
+  LM B1, B2, USigmap, QUS, USQ, iGamma;
+};
+
+// set_iLambda(iLambda, e_iQ, iQ, Sigmap, GaugeK) after its exponential (v from StoutSiteExp(iQ)).
+template <class LM, class SC>
+accelerator_inline void StoutSiteLambda(const StoutSiteScalars &K, const LM &unity, const SC &one, const LM &iQ,
+                                        const LM &Sigmap, const LM &GaugeK, const StoutSiteValues<LM, SC> &v,
+                                        StoutSiteLambdaValues<LM, SC> &s, LM &iLambda)
+{
+  s.xi1 = STOUT_STMT(cos(LD_w) / (LD_w * LD_w) - sin(LD_w) / (LD_w * LD_w * LD_w));  // func_xi1(w)
+#define LD_xi1 STOUT_LD(s.xi1)
+
+  // The first factor goes through HasenOpaque before its product: the Lattice kernel of this
+  // statement, the largest of the function, does not fuse across that point, and without the
+  // barrier this function does (found by trying each sub-expression; the stage-by-stage lines of
+  // production/hasen/tests/test_cmunu_stencil.cc check it).
+  s.r01 = STOUT_STMT(HasenOpaque(K.c2 * LD_u + timesI(K.c2 * (LD_u2 - LD_w2))) * LD_e2iu +
+                     LD_emiu * ((K.c16 * LD_u * LD_cosw + K.c2 * LD_u * (K.c3 * LD_u2 + LD_w2) * LD_xi0) +
+                                timesI(K.m8 * LD_u2 * LD_cosw + K.c2 * (K.c9 * LD_u2 + LD_w2) * LD_xi0)));
+  s.r11 = STOUT_STMT((K.c2 * STOUT_LD(one) + timesI(K.c4 * LD_u)) * LD_e2iu +
+                     LD_emiu * ((K.m2 * LD_cosw + (K.c3 * LD_u2 - LD_w2) * LD_xi0) +
+                                timesI((K.c2 * LD_u * LD_cosw + K.c6 * LD_u * LD_xi0))));
+  s.r21 = STOUT_STMT(K.c2 * timesI(LD_e2iu) + LD_emiu * (K.m3 * LD_u * LD_xi0 + timesI(LD_cosw - K.c3 * LD_xi0)));
+  s.r02 = STOUT_STMT(K.m2 * LD_e2iu + LD_emiu * (K.m8 * LD_u2 * LD_xi0 +
+                                                 timesI(K.c2 * LD_u * (LD_cosw + LD_xi0 + K.c3 * LD_u2 * LD_xi1))));
+  s.r12 = STOUT_STMT(LD_emiu * (K.c2 * LD_u * LD_xi0 + timesI(-LD_cosw - LD_xi0 + K.c3 * LD_u2 * LD_xi1)));
+  s.r22 = STOUT_STMT(LD_emiu * (LD_xi0 - timesI(K.c3 * LD_u * LD_xi1)));
+
+  s.fden = STOUT_STMT(STOUT_LD(one) / (K.c2 * (K.c9 * LD_u2 - LD_w2) * (K.c9 * LD_u2 - LD_w2)));
+
+  s.b10 = STOUT_STMT(K.c2 * LD_u * STOUT_LD(s.r01) + (K.c3 * LD_u2 - LD_w2) * STOUT_LD(s.r02) -
+                     (K.c30 * LD_u2 + K.c2 * LD_w2) * STOUT_LD(v.f0));
+  s.b11 = STOUT_STMT(K.c2 * LD_u * STOUT_LD(s.r11) + (K.c3 * LD_u2 - LD_w2) * STOUT_LD(s.r12) -
+                     (K.c30 * LD_u2 + K.c2 * LD_w2) * STOUT_LD(v.f1));
+  s.b12 = STOUT_STMT(K.c2 * LD_u * STOUT_LD(s.r21) + (K.c3 * LD_u2 - LD_w2) * STOUT_LD(s.r22) -
+                     (K.c30 * LD_u2 + K.c2 * LD_w2) * STOUT_LD(v.f2));
+  s.b20 = STOUT_STMT(STOUT_LD(s.r01) - (K.c3 * LD_u) * STOUT_LD(s.r02) - (K.c24 * LD_u) * STOUT_LD(v.f0));
+  s.b21 = STOUT_STMT(STOUT_LD(s.r11) - (K.c3 * LD_u) * STOUT_LD(s.r12) - (K.c24 * LD_u) * STOUT_LD(v.f1));
+  s.b22 = STOUT_STMT(STOUT_LD(s.r21) - (K.c3 * LD_u) * STOUT_LD(s.r22) - (K.c24 * LD_u) * STOUT_LD(v.f2));
+  s.b10 = STOUT_STMT(STOUT_LD(s.b10) * STOUT_LD(s.fden));
+  s.b11 = STOUT_STMT(STOUT_LD(s.b11) * STOUT_LD(s.fden));
+  s.b12 = STOUT_STMT(STOUT_LD(s.b12) * STOUT_LD(s.fden));
+  s.b20 = STOUT_STMT(STOUT_LD(s.b20) * STOUT_LD(s.fden));
+  s.b21 = STOUT_STMT(STOUT_LD(s.b21) * STOUT_LD(s.fden));
+  s.b22 = STOUT_STMT(STOUT_LD(s.b22) * STOUT_LD(s.fden));
+
+  s.B1 = STOUT_STMT(STOUT_LD(s.b10) * STOUT_LD(unity) + timesMinusI(STOUT_LD(s.b11)) * STOUT_LD(iQ) -
+                    STOUT_LD(s.b12) * STOUT_LD(v.iQ2));
+  s.B2 = STOUT_STMT(STOUT_LD(s.b20) * STOUT_LD(unity) + timesMinusI(STOUT_LD(s.b21)) * STOUT_LD(iQ) -
+                    STOUT_LD(s.b22) * STOUT_LD(v.iQ2));
+  s.USigmap = STOUT_STMT(STOUT_LD(GaugeK) * STOUT_LD(Sigmap));
+  s.tr1 = STOUT_STMT(trace(STOUT_LD(s.USigmap) * STOUT_LD(s.B1)));
+  s.tr2 = STOUT_STMT(trace(STOUT_LD(s.USigmap) * STOUT_LD(s.B2)));
+  s.QUS = STOUT_STMT(STOUT_LD(iQ) * STOUT_LD(s.USigmap));
+  s.USQ = STOUT_STMT(STOUT_LD(s.USigmap) * STOUT_LD(iQ));
+  s.iGamma = STOUT_STMT(STOUT_LD(s.tr1) * STOUT_LD(iQ) - timesI(STOUT_LD(s.tr2)) * STOUT_LD(v.iQ2) +
+                        timesI(STOUT_LD(v.f1)) * STOUT_LD(s.USigmap) + STOUT_LD(v.f2) * STOUT_LD(s.QUS) +
+                        STOUT_LD(v.f2) * STOUT_LD(s.USQ));
+  iLambda = STOUT_STMT(Ta(STOUT_LD(s.iGamma)));
+#undef LD_xi1
+}
+#undef LD_u
+#undef LD_w
+#undef LD_u2
+#undef LD_w2
+#undef LD_cosw
+#undef LD_emiu
+#undef LD_e2iu
+#undef LD_xi0
+
 template <class Gimpl>
 class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
  public:
@@ -329,6 +574,88 @@ class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
     k.t_extract += (t2 - t1) * 1e-6;
   }
 
+ public:
+  // Public: a function that holds a device kernel cannot be a protected or private member.
+  // In the two kernels below M2 is what a kernel thread reads of one direction of a GaugeField
+  // site, LM the same as a GaugeLinkField site and SC the matching LatticeComplex site.
+
+  // The loop over mu of Smear_Stout::smear in one kernel, every direction of u_smr written:
+  //   iQ = Ta(C_mu adj(U_mu));  u_smr_mu = exp(iQ) U_mu.
+  void StoutLinksSite(GaugeField &u_smr, const GaugeField &U, const GaugeField &C) const
+  {
+    GridBase *grid = U.Grid();
+    conformable(grid, C.Grid());
+    conformable(grid, u_smr.Grid());
+    const StoutSiteScalars sc;
+    autoView(U_v, U, AcceleratorRead);
+    autoView(C_v, C, AcceleratorRead);
+    autoView(S_v, u_smr, AcceleratorWriteDiscard);
+    accelerator_for(ss, grid->oSites(), (size_t)grid->Nsimd(), {
+      typedef decltype(coalescedRead(U_v[0](0))) M2;
+      typedef iScalar<M2> LM;
+      typedef decltype(trace(LM())) SC;
+      LM unity;
+      SC one;
+      StoutSiteUnits(sc, unity, one);
+      for (int mu = 0; mu < Nd; mu++) {
+        LM Umu, Cmu, Udag, iQ, t;
+        Umu() = coalescedRead(U_v[ss](mu));
+        Cmu() = coalescedRead(C_v[ss](mu));
+        Udag = StoutSiteAdj(Umu);
+        iQ = StoutSiteTaProduct(Cmu, Udag);
+        StoutSiteValues<LM, SC> v;
+        StoutSiteExp(sc, unity, one, iQ, v);
+        t = StoutSiteProduct(v.e_iQ, Umu);
+        coalescedWrite(S_v[ss](mu), t());
+      }
+    });
+  }
+
+  // The loop over mu of AnalyticSmearedForce before the derivative of the staples, in one kernel,
+  // every direction of SigmaK and iLambda written:
+  //   iQ = Ta(C_mu adj(U_mu));  iLambda_mu, exp(iQ) from set_iLambda;
+  //   SigmaK_mu = SigmaKPrime_mu exp(iQ) + adj(C_mu) iLambda_mu.
+  void ForceLocalSite(GaugeField &SigmaK, GaugeField &iLambda, const GaugeField &C, const GaugeField &GaugeK,
+                      const GaugeField &SigmaKPrime) const
+  {
+    GridBase *grid = GaugeK.Grid();
+    conformable(grid, C.Grid());
+    conformable(grid, SigmaKPrime.Grid());
+    conformable(grid, SigmaK.Grid());
+    conformable(grid, iLambda.Grid());
+    const StoutSiteScalars sc;
+    autoView(U_v, GaugeK, AcceleratorRead);
+    autoView(C_v, C, AcceleratorRead);
+    autoView(P_v, SigmaKPrime, AcceleratorRead);
+    autoView(S_v, SigmaK, AcceleratorWriteDiscard);
+    autoView(L_v, iLambda, AcceleratorWriteDiscard);
+    accelerator_for(ss, grid->oSites(), (size_t)grid->Nsimd(), {
+      typedef decltype(coalescedRead(U_v[0](0))) M2;
+      typedef iScalar<M2> LM;
+      typedef decltype(trace(LM())) SC;
+      LM unity;
+      SC one;
+      StoutSiteUnits(sc, unity, one);
+      for (int mu = 0; mu < Nd; mu++) {
+        LM Umu, Cmu, Sp, Udag, iQ, iL, Cdag, t;
+        Umu() = coalescedRead(U_v[ss](mu));
+        Cmu() = coalescedRead(C_v[ss](mu));
+        Sp() = coalescedRead(P_v[ss](mu));
+        Udag = StoutSiteAdj(Umu);
+        iQ = StoutSiteTaProduct(Cmu, Udag);
+        StoutSiteValues<LM, SC> v;
+        StoutSiteExp(sc, unity, one, iQ, v);
+        StoutSiteLambdaValues<LM, SC> s;
+        StoutSiteLambda(sc, unity, one, iQ, Sp, Umu, v, s, iL);
+        Cdag = StoutSiteAdj(Cmu);
+        t = StoutSiteSigma(Sp, v.e_iQ, Cdag, iL);
+        coalescedWrite(S_v[ss](mu), t());
+        coalescedWrite(L_v[ss](mu), iL());
+      }
+    });
+  }
+
+ protected:
   // Smear_Stout::smear(u_smr, U), statement by statement, with the padded staples and the
   // coalesced peek/poke. OrthogDim is -1 here (checked in the constructor).
   void StoutSmear(GaugeField &u_smr, const GaugeField &U) const
@@ -336,11 +663,9 @@ class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
     GridBase *grid = U.Grid();
     auto &k = K(grid);
     GaugeField C(grid);
-    GaugeLinkField tmp(grid), iq_mu(grid), Umu(grid);
 
     std::cout << GridLogDebug << "Stout smearing started\n";
 
-    u_smr = U;
     double t0 = usecond();
     {
       GaugeField Upad = k.S->Pad(U);
@@ -348,13 +673,19 @@ class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
       ApeSmear(C, Upad);
     }
     double t1 = usecond();
-    for (int mu = 0; mu < Nd; mu++) {
-      HasenPeekLorentz(Umu, U, mu);
-      HasenPeekLorentz(tmp, C, mu);
-      iq_mu = Ta(tmp * adj(Umu));
-      this->StoutSmearing->exponentiate_iQ(tmp, iq_mu);
-      GaugeLinkField t = tmp * Umu;
-      HasenPokeLorentz(u_smr, t, mu);
+    if (PaddedStoutSiteKernelsEnabled()) {
+      StoutLinksSite(u_smr, U, C);
+    } else {
+      GaugeLinkField tmp(grid), iq_mu(grid), Umu(grid);
+      u_smr = U;
+      for (int mu = 0; mu < Nd; mu++) {
+        HasenPeekLorentz(Umu, U, mu);
+        HasenPeekLorentz(tmp, C, mu);
+        iq_mu = Ta(tmp * adj(Umu));
+        this->StoutSmearing->exponentiate_iQ(tmp, iq_mu);
+        GaugeLinkField t = tmp * Umu;
+        HasenPokeLorentz(u_smr, t, mu);
+      }
     }
     k.t_stout += (usecond() - t1) * 1e-6;
     std::cout << GridLogDebug << "Stout smearing completed\n";
@@ -395,10 +726,6 @@ class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
     GridBase *grid = GaugeK.Grid();
     auto &k = K(grid);
     GaugeField SigmaK(grid), iLambda(grid);
-    GaugeLinkField iLambda_mu(grid);
-    GaugeLinkField iQ(grid), e_iQ(grid);
-    GaugeLinkField SigmaKPrime_mu(grid);
-    GaugeLinkField GaugeKmu(grid), Cmu(grid);
 
     double t0 = usecond();
     GaugeField Upad = k.S->Pad(GaugeK);  // for the staples and the derivative
@@ -406,18 +733,26 @@ class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
     {
       GaugeField C(grid);
       ApeSmear(C, Upad);  // StoutSmearing->BaseSmear(C, GaugeK)
-      SigmaK = Zero();
-      iLambda = Zero();
       double t1 = usecond();
-      for (int mu = 0; mu < Nd; mu++) {
-        HasenPeekLorentz(Cmu, C, mu);
-        HasenPeekLorentz(GaugeKmu, GaugeK, mu);
-        HasenPeekLorentz(SigmaKPrime_mu, SigmaKPrime, mu);
-        iQ = Ta(Cmu * adj(GaugeKmu));
-        this->set_iLambda(iLambda_mu, e_iQ, iQ, SigmaKPrime_mu, GaugeKmu);
-        GaugeLinkField t = SigmaKPrime_mu * e_iQ + adj(Cmu) * iLambda_mu;
-        HasenPokeLorentz(SigmaK, t, mu);
-        HasenPokeLorentz(iLambda, iLambda_mu, mu);
+      if (PaddedStoutSiteKernelsEnabled()) {
+        ForceLocalSite(SigmaK, iLambda, C, GaugeK, SigmaKPrime);
+      } else {
+        GaugeLinkField iLambda_mu(grid);
+        GaugeLinkField iQ(grid), e_iQ(grid);
+        GaugeLinkField SigmaKPrime_mu(grid);
+        GaugeLinkField GaugeKmu(grid), Cmu(grid);
+        SigmaK = Zero();
+        iLambda = Zero();
+        for (int mu = 0; mu < Nd; mu++) {
+          HasenPeekLorentz(Cmu, C, mu);
+          HasenPeekLorentz(GaugeKmu, GaugeK, mu);
+          HasenPeekLorentz(SigmaKPrime_mu, SigmaKPrime, mu);
+          iQ = Ta(Cmu * adj(GaugeKmu));
+          this->set_iLambda(iLambda_mu, e_iQ, iQ, SigmaKPrime_mu, GaugeKmu);
+          GaugeLinkField t = SigmaKPrime_mu * e_iQ + adj(Cmu) * iLambda_mu;
+          HasenPokeLorentz(SigmaK, t, mu);
+          HasenPokeLorentz(iLambda, iLambda_mu, mu);
+        }
       }
       k.t_local += (usecond() - t1) * 1e-6;
     }
@@ -489,5 +824,8 @@ class PaddedSmearedConfiguration : public SmearedConfiguration<Gimpl> {
   bool fast_ = false;
   RealD rho_[Nd][Nd];
 };
+
+#undef STOUT_STMT
+#undef STOUT_LD
 
 NAMESPACE_END(Grid);

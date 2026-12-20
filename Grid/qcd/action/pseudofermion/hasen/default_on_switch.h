@@ -27,9 +27,10 @@
 // default_on_switch.h: how the 0/1 switches of the hasen headers are read.
 // HasenSwitch(name, dflt): unset or empty = dflt; 1 = on; 0 = off; any other value stops the run
 // with an error message on Grid's error log stream and a GRID_ASSERT.
-// HasenDefaultOnSwitch(name): the four default-on fast paths, HASEN_GRID_PADDED_SMEAR,
-// HASEN_GRID_FS_STENCIL, HASEN_GRID_FAST_LINKS, HASEN_GRID_FUSED_CLOVER_BUILD: unset, empty or 1
-// = the fast path; 0 = Grid's stock code for the same step (for comparison).
+// HasenDefaultOnSwitch(name): the five default-on fast paths, HASEN_GRID_PADDED_SMEAR,
+// HASEN_GRID_STOUT_SITE_KERNELS, HASEN_GRID_FS_STENCIL, HASEN_GRID_FAST_LINKS,
+// HASEN_GRID_FUSED_CLOVER_BUILD: unset, empty or 1 = the fast path; 0 = Grid's stock code for the
+// same step (for comparison).
 // Each caller reads its switch once (function-local static).
 #include <Grid/GridCore.h>
 #include <cstdlib>
