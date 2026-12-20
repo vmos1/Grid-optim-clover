@@ -1013,6 +1013,11 @@ RealD axpyMultiNormImpl(Lattice<vobj> &z,const std::vector<ComplexD> &b,
   // Persistent scratch (ReductionScratch), as the other reductions.
   inner_t *inner_tmp_v = ReductionScratch<inner_t>(ReductionScratchSites, do_norm ? sites : 1);
 
+  // z = from + ... is an assignment to z: it takes from's checkerboard, as axpy's result takes
+  // its argument's.  Without this a z that was never written (a red-black field is constructed
+  // Even) fails the conformable checks below when `from` and the window are Odd.
+  if ( from ) z.Checkerboard() = from->Checkerboard();
+
   if ( m==0 ) {
     if ( from ) z = *from;
     if ( do_norm ) return norm2(z);
