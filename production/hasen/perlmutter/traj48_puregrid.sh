@@ -46,6 +46,9 @@
 #   TIMEOUT_MIN         default 210 (3.5 h)
 #   DEVICE_MEM_MB       default 16000 for a binary that contains HASEN_GRID_SHARE_OP_FIELDS,
 #                       else 8000 (--device-mem; sections 2 and 9)
+#   GRID_ALLOC_NCACHE_LARGE  default 64 for a binary that contains HASEN_GRID_SHARE_OP_FIELDS,
+#                       else Grid's own default: freed device blocks Grid keeps for reuse
+#                       (sections 2 and 9)
 #   RAT_BOUNDS_CHECK_FREQ, RAT_BOUNDS_CHECK_TOL, RAT_BOUNDS_CHECK_ABORT  the strange
 #                       bounds check, default 10 / 1e-6 / 1 (section 5)
 #   RAT_DEGREE_MD       degree of the strange force's approximation, default 12 (section 5);
@@ -219,6 +222,12 @@ HAS_KSTACK_FIX=0
 if [ "$(grep -c -a -F HASEN_GRID_SHARE_OP_FIELDS "$BIN" || true)" -gt 0 ]; then HAS_KSTACK_FIX=1; fi
 if [ "$HAS_KSTACK_FIX" = 1 ]; then DEVICE_MEM_DEFAULT=16000; else DEVICE_MEM_DEFAULT=8000; fi
 DEVICE_MEM_MB=${DEVICE_MEM_MB:-$DEVICE_MEM_DEFAULT}
+# Grid's allocator keeps freed device blocks for reuse, GRID_ALLOC_NCACHE_LARGE of them for
+# blocks of 4 KB to 2 GB (Grid's default 8, range 0..127); the blocks it holds are not counted
+# against --device-mem. 64 is the default here for a binary with the kernel-stack fix, which
+# has the device memory for it (section 9); any other binary keeps Grid's default (empty).
+if [ "$HAS_KSTACK_FIX" = 1 ]; then ALLOC_NCACHE_DEFAULT=64; else ALLOC_NCACHE_DEFAULT=; fi
+ALLOC_NCACHE_LARGE=${GRID_ALLOC_NCACHE_LARGE:-$ALLOC_NCACHE_DEFAULT}
 GPU_MON_MS=${GPU_MON_MS:-2000}
 VERBOSE_MEM_REQ=${INTEGRATOR_VERBOSE_MEM:-0}
 CHECKPOINT_ROOT=${CHECKPOINT_ROOT:-${PSCRATCH:+$PSCRATCH/grid_pure_hmc/ckpt}}
@@ -232,6 +241,7 @@ if [ -z "${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS+x}" ]; then HASEN_GRID_MIXED_CG_HE
 [ -z "$RESUME_TRAJ_REQ" ] || [[ "$RESUME_TRAJ_REQ" =~ ^[0-9]+$ ]] || die "RESUME_TRAJ must be a trajectory number, got '$RESUME_TRAJ_REQ'"
 [[ "$TIMEOUT_MIN" =~ ^[1-9][0-9]*$ ]] || die "TIMEOUT_MIN must be a positive integer (minutes), got '$TIMEOUT_MIN'"
 [[ "$DEVICE_MEM_MB" =~ ^[1-9][0-9]*$ ]] || die "DEVICE_MEM_MB must be a positive integer (MB), got '$DEVICE_MEM_MB'"
+[ -z "$ALLOC_NCACHE_LARGE" ] || { [[ "$ALLOC_NCACHE_LARGE" =~ ^[0-9]+$ ]] && [ "$ALLOC_NCACHE_LARGE" -le 127 ]; } || die "GRID_ALLOC_NCACHE_LARGE must be an integer 0..127, got '$ALLOC_NCACHE_LARGE'"
 [[ "$GPU_MON_MS" =~ ^[0-9]+$ ]] || die "GPU_MON_MS must be a non-negative integer (ms), got '$GPU_MON_MS'"
 [ -n "$CHECKPOINT_ROOT" ] || die "CHECKPOINT_ROOT is empty and \$PSCRATCH is not set; give CHECKPOINT_ROOT=<absolute dir> or CHECKPOINT_ROOT=rundir"
 [ "$CHECKPOINT_ROOT" = rundir ] || [[ "$CHECKPOINT_ROOT" = /* ]] || die "CHECKPOINT_ROOT must be an absolute path or 'rundir', got '$CHECKPOINT_ROOT'"
@@ -565,6 +575,12 @@ NTASKS=16
 # from its own peak at 8000 (gpu_mem_peak.txt), keeping >= 5 GB free. Binaries with the
 # kernel-stack fix (HAS_KSTACK_FIX=1, section 2) default to
 # 16000: 48^3 baseG force time -11.9%, peak 28.7 GB, 12.2 GB free on 40 GB cards.
+# GRID_ALLOC_NCACHE_LARGE (section 2), measured on the W170L12 ladder at cap 16000, one 48^3
+# trajectory on 40 GB cards, results identical in all three: Grid's default 8 -> 1,061 s, peak
+# 28.4 GB; 64 -> 993 s, peak 33.1 GB (7.8 GB free); 127 -> 962 s, peak 37.3 GB (3.7 GB free).
+# The time saved is device allocations (about 2 ms each) that a kept block avoids. Raise it or
+# the cap only while >= 5 GB stays free.
+if [ -n "$ALLOC_NCACHE_LARGE" ]; then export GRID_ALLOC_NCACHE_LARGE=$ALLOC_NCACHE_LARGE; fi
 GRID_ARGS=(--grid "$LATT" --mpi "$MPI_GEOM" --accelerator-threads 8 --shm 2048 --shm-mpi 0 --comms-overlap --device-mem "$DEVICE_MEM_MB")
 read -r -a GRID_EXTRA_WORDS <<< "${GRID_EXTRA_ARGS:-}"
 GRID_ARGS+=("${GRID_EXTRA_WORDS[@]}")
@@ -856,6 +872,7 @@ ENV_KV=(
   "GRID_MIXED_CG_RUNGS=${HASEN_GRID_MIXED_CG_RUNGS:-none}" "GRID_MIXED_CG_HEATBATH_RUNGS=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"
   "MPICH_IPC=$MPICH_GPU_IPC_ENABLED" "MPICH_RDMA=$MPICH_RDMA_ENABLED_CUDA"
   "MPICH_NIC=$MPICH_OFI_NIC_POLICY" "OMP=$OMP_NUM_THREADS" "DEVICE_MEM_MB=$DEVICE_MEM_MB"
+  "ALLOC_NCACHE_LARGE=${ALLOC_NCACHE_LARGE:-grid}"
   "VERBOSE_MEM=$VERBOSE_MEM" "GPU_MON_MS=$GPU_MON_MS" "TIMEOUT_MIN=$TIMEOUT_MIN" "ALLOC_LEFT_MIN=${ALLOC_LEFT_MIN:-unknown}"
   "PHYS=$PHYS"
   "HASEN_GRID_EXTRA=\"$HASEN_GRID_EXTRA\"" "GRID_MG_ENV=\"$GRID_MG_ENV\"" "GRID_FLAGS=\"${GRID_ARGS[*]}\""
