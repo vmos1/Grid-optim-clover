@@ -464,6 +464,34 @@ void WilsonFermion<Impl>::DhopInternalOverlappedComms(StencilImpl &st,
     st.HaloGather(in,compressor);
   }
 
+  /////////////////////////////
+  // The compute interior. It reads the input field, the links and the local
+  // stencil legs only, and the gathers of HaloGather are complete, so it does
+  // not depend on the comms.
+  /////////////////////////////
+  int Opt = WilsonKernelsStatic::Opt;
+  auto interior = [&]() {
+    if (dag == DaggerYes) {
+      GRID_TRACE("DhopDagInterior");
+      Kernels::DhopDagKernel(Opt,st,U,st.CommBuf(),1,U.oSites(),in,out,1,0);
+    } else {
+      GRID_TRACE("DhopInterior");
+      Kernels::DhopKernel(Opt,st,U,st.CommBuf(),1,U.oSites(),in,out,1,0);
+    }
+  };
+  // On an accelerator the interior kernel is launched without waiting for it,
+  // so launch it before the comms are started: the device then computes while
+  // the host sets the exchange up (a node barrier, the MPI requests, the
+  // intranode copies), in place of idling until that is done. On a host build
+  // the interior call blocks, so the comms are started first, as before.
+  // HASEN_GRID_DHOP_INTERIOR_FIRST=0 keeps the old order on an accelerator.
+#ifdef GRID_ACCELERATED
+  static const bool interior_first = [](){ const char *e = getenv("HASEN_GRID_DHOP_INTERIOR_FIRST"); return !(e && e[0]=='0'); }();
+#else
+  static const bool interior_first = false;
+#endif
+  if ( interior_first ) interior();
+
   tracePush("Communication");
   st.CommunicateBegin(requests);
 
@@ -475,17 +503,7 @@ void WilsonFermion<Impl>::DhopInternalOverlappedComms(StencilImpl &st,
     st.CommsMergeSHM(compressor);
   }
 
-  /////////////////////////////
-  // do the compute interior
-  /////////////////////////////
-  int Opt = WilsonKernelsStatic::Opt;
-  if (dag == DaggerYes) {
-    GRID_TRACE("DhopDagInterior");
-    Kernels::DhopDagKernel(Opt,st,U,st.CommBuf(),1,U.oSites(),in,out,1,0);
-  } else {
-    GRID_TRACE("DhopInterior");
-    Kernels::DhopKernel(Opt,st,U,st.CommBuf(),1,U.oSites(),in,out,1,0);
-  }
+  if ( !interior_first ) interior();
 
   /////////////////////////////
   // Complete comms
