@@ -64,6 +64,25 @@ public:
     }
   }
 
+  // The red-black grid for the half-checkerboard force fields of MpcDeriv and MpcDagDeriv.
+  // When the force lives on the operator's gauge grid and the operator's red-black gauge grid
+  // is the standard one of that grid (every dimension checkerboarded, as
+  // GridRedBlackCartesian(full) makes it), that grid is used and nothing is built. Otherwise
+  // one is built from the force's grid for this call and handed back in `built`, which must
+  // outlive the fields made on it: an Ls-vectorised operator's gauge grid is not the HMC's,
+  // and its red-black grid is not conformable with the HMC force field.
+  GridBase *ForceRedBlackGrid(const GaugeField &Force,std::unique_ptr<GridRedBlackCartesian> &built) {
+    GridBase *cb = this->_Mat.GaugeRedBlackGrid();
+    bool standard = ( Force.Grid() == this->_Mat.GaugeGrid() ) && ( cb != nullptr );
+    if ( standard ) {
+      standard = ( cb->_ndimension == Force.Grid()->_ndimension ) && ( cb->_checker_dim == 0 );
+      for(int d=0; standard && d<cb->_ndimension; d++) standard = ( cb->_checker_dim_mask[d] == 1 );
+    }
+    if ( standard ) return cb;
+    built.reset(new GridRedBlackCartesian(Force.Grid()));
+    return built.get();
+  }
+
   void MpcDeriv(GaugeField &Force,const FermionField &U,const FermionField &V) {
 
     GridBase *fgrid   = this->_Mat.FermionGrid();
@@ -100,7 +119,8 @@ public:
     // it is not conformable with the HMC force field
     // Case: Ls vectorised fields
     // INHERIT FROM THE Force field instead
-    GridRedBlackCartesian* forcecb = new GridRedBlackCartesian(Force.Grid());
+    std::unique_ptr<GridRedBlackCartesian> built;
+    GridBase *forcecb = ForceRedBlackGrid(Force,built);
     GaugeField ForceO(forcecb);
     GaugeField ForceE(forcecb);
 
@@ -123,8 +143,6 @@ public:
 
     AssembleForce(Force,ForceE,ForceO);
     Force=-Force;
-
-    delete forcecb;
   }
 
 
@@ -162,7 +180,8 @@ public:
     // NOTE Guido: WE DO NOT WANT TO USE THE ucbgrid GRID FOR THE FORCE
     // it is not conformable with the HMC force field
     // INHERIT FROM THE Force field instead
-    GridRedBlackCartesian* forcecb = new GridRedBlackCartesian(Force.Grid());
+    std::unique_ptr<GridRedBlackCartesian> built;
+    GridBase *forcecb = ForceRedBlackGrid(Force,built);
     GaugeField ForceO(forcecb);
     GaugeField ForceE(forcecb);
 
@@ -181,8 +200,6 @@ public:
 
     AssembleForce(Force,ForceE,ForceO);
     Force=-Force;
-
-    delete forcecb;
   }
 
 };

@@ -491,10 +491,23 @@ public:
     }
     BLAS_CP.resize(unpadded_sites);
 
+    // Every pointer table below is filled on the host and copied to the device
+    // once. An acceleratorPut per entry is one blocking device copy per entry.
+    typedef std::vector<CoarseBLASScalar *> HostPointerTable;
+    auto upload = [](const HostPointerTable &host,deviceVector<CoarseBLASScalar *> &dev) {
+      GRID_ASSERT(host.size()==dev.size());
+      if ( host.size() ) {
+	acceleratorCopyToDevice((void *)&host[0],(void *)&dev[0],host.size()*sizeof(CoarseBLASScalar *));
+      }
+    };
+
     // Site identity mapping for C
-    for(int ss=0;ss<unpadded_sites;ss++){
-      CoarseBLASScalar *ptr = (CoarseBLASScalar *)&BLAS_C[ss*nrhs];
-      acceleratorPut(BLAS_CP[ss],ptr);
+    {
+      HostPointerTable cp(unpadded_sites);
+      for(int ss=0;ss<unpadded_sites;ss++){
+	cp[ss] = (CoarseBLASScalar *)&BLAS_C[ss*nrhs];
+      }
+      upload(cp,BLAS_CP);
     }
 
     // Grouped output: LegGroup partial results, each the full C volume, and
@@ -507,12 +520,18 @@ public:
     BLAS_Cg.resize (LegGroup*nrhs*unpadded_sites);
     BLAS_CPg.resize(LegGroup*unpadded_sites);
     BLAS_CPr.resize(rem*unpadded_sites);
-    for(int l=0;l<LegGroup;l++){
-      for(int ss=0;ss<unpadded_sites;ss++){
-	CoarseBLASScalar *ptr = (CoarseBLASScalar *)&BLAS_Cg[(l*unpadded_sites+ss)*nrhs];
-	acceleratorPut(BLAS_CPg[l*unpadded_sites+ss],ptr);
-	if ( l<rem ) acceleratorPut(BLAS_CPr[l*unpadded_sites+ss],ptr);
+    {
+      HostPointerTable cpg(BLAS_CPg.size());
+      HostPointerTable cpr(BLAS_CPr.size());
+      for(int l=0;l<LegGroup;l++){
+	for(int ss=0;ss<unpadded_sites;ss++){
+	  CoarseBLASScalar *ptr = (CoarseBLASScalar *)&BLAS_Cg[(l*unpadded_sites+ss)*nrhs];
+	  cpg[l*unpadded_sites+ss] = ptr;
+	  if ( l<rem ) cpr[l*unpadded_sites+ss] = ptr;
+	}
       }
+      upload(cpg,BLAS_CPg);
+      upload(cpr,BLAS_CPr);
     }
     BLAS_BPg.resize(ng);
     for(int g=0;g<ng;g++){
@@ -530,10 +549,11 @@ public:
       for(int g=0;g<KChunks();g++){
 	int legs = KLegs(g);
 	BLAS_BKP[g].resize(unpadded_sites);
+	HostPointerTable bkp(unpadded_sites);
 	for(int32_t ss=0;ss<unpadded_sites;ss++){
-	  CoarseBLASScalar *ptr = &BLAS_BK[(uint64_t)ss*nrhs*legs*nbasis];
-	  acceleratorPut(BLAS_BKP[g][ss],ptr);
+	  bkp[ss] = &BLAS_BK[(uint64_t)ss*nrhs*legs*nbasis];
 	}
+	upload(bkp,BLAS_BKP[g]);
       }
       BLAS_BPflat.resize((uint64_t)geom.npoint*unpadded_sites);
     }
@@ -544,6 +564,10 @@ public:
     std::vector<GeneralStencilEntry> entries(Stencil._entries.size());
     acceleratorCopyFromDevice(&Stencil._entries[0],&entries[0],
 			      entries.size()*sizeof(GeneralStencilEntry));
+    std::vector<HostPointerTable> bp(geom.npoint,HostPointerTable(unpadded_sites));
+    std::vector<HostPointerTable> bpg(ng);
+    for(int g=0;g<ng;g++) bpg[g].resize(BLAS_BPg[g].size());
+    HostPointerTable bpflat(BLAS_BPflat.size());
     int32_t j=0; // Interior point counter (unpadded)
     for(int32_t s=0;s<padded_sites;s++){ // D volume, padded
       int ghost_zone=0;
@@ -561,14 +585,18 @@ public:
 	  nbr = nbr*nrhs;                                              // D -> D+1, rhs innermost
 	  GRID_ASSERT(nbr<BLAS_B.size());
 	  CoarseBLASScalar * ptr = (CoarseBLASScalar *)&BLAS_B[nbr];
-	  acceleratorPut(BLAS_BP[point][j],ptr); // neighbour indexing in ghost zone volume
-	  acceleratorPut(BLAS_BPg[point/LegGroup][(point%LegGroup)*unpadded_sites+j],ptr);
-	  if ( KFold ) acceleratorPut(BLAS_BPflat[(uint64_t)point*unpadded_sites+j],ptr);
+	  GRID_ASSERT(j<unpadded_sites);
+	  bp[point][j] = ptr; // neighbour indexing in ghost zone volume
+	  bpg[point/LegGroup][(point%LegGroup)*unpadded_sites+j] = ptr;
+	  if ( KFold ) bpflat[(uint64_t)point*unpadded_sites+j] = ptr;
 	}
 	j++;
       }
     }
     GRID_ASSERT(j==unpadded_sites);
+    for(int p=0;p<geom.npoint;p++) upload(bp[p],BLAS_BP[p]);
+    for(int g=0;g<ng;g++)          upload(bpg[g],BLAS_BPg[g]);
+    upload(bpflat,BLAS_BPflat);
   }
   // sync=0: the copy is left in flight on the compute stream (M, where only
   // device work on that stream follows); the default, sync=1, waits for it.
