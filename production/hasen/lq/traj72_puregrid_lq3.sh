@@ -37,7 +37,9 @@
 #                    the earlier run's later trajectories are not part of the new chain
 #   LADDER           Hasenbusch masses, light first, tail last, default
 #                    -0.2423,-0.2385,-0.2320,-0.2180,-0.1870 (ratio rungs 0..3, tail -0.1870)
-#   MDSTEPS          outer force-gradient steps per trajectory (TRAJL 1.0), default 16
+#   MDSTEPS          outer force-gradient steps per trajectory, default 16
+#   TRAJL            trajectory length in MD time, default 1.0; the outer step is TRAJL / MDSTEPS,
+#                    so scale MDSTEPS with TRAJL to keep the step size (and dH) unchanged
 #   RAT_LO, RAT_HI, RAT_DEGREE   the strange rational, default 7e-4, 35.0, 20
 #   RAT_BOUNDS_CHECK_FREQ   check the strange bounds every n-th refresh, default 10 (0 = off)
 #   RAT_BOUNDS_CHECK_ABORT  1 = abort on a failure (default), 0 = WARNING line and continue
@@ -121,6 +123,7 @@ RESUME_FROM=${RESUME_FROM:-}
 RESUME_TRAJ_REQ=${RESUME_TRAJ:-}
 G_LADDER=${LADDER:--0.2423,-0.2385,-0.2320,-0.2180,-0.1870}
 G_MDSTEPS=${MDSTEPS:-16}
+G_TRAJL=${TRAJL:-1.0}
 G_RAT_LO=${RAT_LO:-7e-4}
 G_RAT_HI=${RAT_HI:-35.0}
 G_RAT_DEG=${RAT_DEGREE:-20}
@@ -140,6 +143,7 @@ else
 fi
 [[ "$G_LADDER" =~ ^-?[0-9]*\.?[0-9]+(,-?[0-9]*\.?[0-9]+)+$ ]] || die "LADDER must be a comma list of at least two masses, got '$G_LADDER'"
 [[ "$G_MDSTEPS" =~ ^[1-9][0-9]*$ ]] || die "MDSTEPS must be a positive integer, got '$G_MDSTEPS'"
+[[ "$G_TRAJL" =~ $NUM_RE ]] && awk -v t="$G_TRAJL" 'BEGIN { exit !(t + 0 > 0) }' || die "TRAJL must be a positive number, got '$G_TRAJL'"
 [[ "$G_RAT_LO" =~ $NUM_RE && "$G_RAT_HI" =~ $NUM_RE ]] || die "RAT_LO and RAT_HI must be numbers, got '$G_RAT_LO' and '$G_RAT_HI'"
 awk -v a="$G_RAT_LO" -v b="$G_RAT_HI" 'BEGIN { exit !(a + 0 > 0 && b + 0 > a + 0) }' || die "need 0 < RAT_LO < RAT_HI, got $G_RAT_LO and $G_RAT_HI"
 [[ "$G_RAT_DEG" =~ ^[1-9][0-9]*$ ]] || die "RAT_DEGREE must be a positive integer, got '$G_RAT_DEG'"
@@ -203,7 +207,7 @@ export HASEN_LADDER=$G_LADDER
 export HASEN_TAIL_LEVEL=inner
 export INTEGRATOR=ForceGradient
 export GAUGE_INNER_MULT=2
-export TRAJL=1.0
+export TRAJL=$G_TRAJL
 export MDSTEPS=$G_MDSTEPS
 export RAT_LO=$G_RAT_LO RAT_HI=$G_RAT_HI RAT_DEGREE=$G_RAT_DEG
 export RAT_BOUNDS_CHECK_FREQ=$G_RBC_FREQ RAT_BOUNDS_CHECK_TOL=1e-6 RAT_BOUNDS_CHECK_ABORT=$G_RBC_ABORT
