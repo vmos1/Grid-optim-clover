@@ -51,11 +51,16 @@ public:
   Integer MaxIterations;
   Integer IterationsToComplete; //Number of iterations the CG took to finish. Filled in upon completion
   RealD TrueResidual;
-  
+  bool ComputeTrueResidual; // At convergence apply the operator once more for the true residual
+                            // (reported, and checked if ErrorOnNoConverge). Defaults true.
+                            // False, for a caller that checks its solution itself: no extra
+                            // operator application, TrueResidual is the iterated residual.
+
   ConjugateGradient(RealD tol, Integer maxit, bool err_on_no_conv = true)
     : Tolerance(tol),
       MaxIterations(maxit),
-      ErrorOnNoConverge(err_on_no_conv)
+      ErrorOnNoConverge(err_on_no_conv),
+      ComputeTrueResidual(true)
   {};
 
   virtual void LogIteration(int k,RealD a,RealD b){
@@ -198,18 +203,27 @@ public:
       if (cp <= rsq) {
 	usecs +=usecond();
         SolverTimer.Stop();
-        Linop.HermOpAndNorm(psi, mmp, d, qq);
-        p = mmp - src;
 	GridBase *grid = src.Grid();
 	RealD DwfFlops = (1452. )*grid->gSites()*4*k
    	               + (8+4+8+4+4)*12*grid->gSites()*k; // CG linear algebra
-        RealD srcnorm = std::sqrt(norm2(src));
-        RealD resnorm = std::sqrt(norm2(p));
-        RealD true_residual = resnorm / srcnorm;
-        std::cout << GridLogMessage << "ConjugateGradient Converged on iteration " << k 
-		  << "\tComputed residual " << std::sqrt(cp / ssq)
-		  << "\tTrue residual " << true_residual
-		  << "\tTarget " << Tolerance << std::endl;
+        RealD true_residual;
+	if ( ComputeTrueResidual ) {
+	  Linop.HermOpAndNorm(psi, mmp, d, qq);
+	  p = mmp - src;
+	  RealD srcnorm = std::sqrt(norm2(src));
+	  RealD resnorm = std::sqrt(norm2(p));
+	  true_residual = resnorm / srcnorm;
+	  std::cout << GridLogMessage << "ConjugateGradient Converged on iteration " << k
+		    << "\tComputed residual " << std::sqrt(cp / ssq)
+		    << "\tTrue residual " << true_residual
+		    << "\tTarget " << Tolerance << std::endl;
+	} else {
+	  true_residual = std::sqrt(cp / ssq);
+	  std::cout << GridLogMessage << "ConjugateGradient Converged on iteration " << k
+		    << "\tComputed residual " << true_residual
+		    << "\tTrue residual not computed"
+		    << "\tTarget " << Tolerance << std::endl;
+	}
 
 	//	std::cout << GridLogMessage << "\tPreamble   " << PreambleTimer.Elapsed() <<std::endl;
 	std::cout << GridLogMessage << "\tPreamble   " << PreambleTimer.Elapsed() <<std::endl;
