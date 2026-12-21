@@ -400,11 +400,25 @@ export CKPT_DIR=$RUN_DIR/ckpt CKPT_INTERVAL=1
 # --cpus-per-task (Slurm >= 22.05), so it is passed again.
 SRUN=(srun --mpi=pmix --nodes="$NODES" --ntasks="$NTASKS" --ntasks-per-node="$PER_NODE" --cpus-per-task="$CPT" --cpu-bind=cores --chdir="$RUN_DIR")
 PROBE='echo "host=$(hostname -s) cpus=$(taskset -cp $$ | cut -d: -f2 | tr -d " ") $(numactl --show 2>/dev/null | grep -E "^(nodebind|membind)" | tr "\n" " ")"'
-# Gate: every rank reports its host, cores and NUMA binding; a failure stops here.
-if ! timeout -k 10s 5m "${SRUN[@]}" --label bash -c "$PROBE" > "$RUN_DIR/numa_binding.raw" 2>&1; then
+# Gate: every rank reports its host, cores and NUMA binding. A step Slurm has not started within
+# 5 minutes is cancelled and requested again, up to PROBE_TRIES tries a minute apart. srun -v logs
+# why a step waits; after each failed try Slurm's view of the job and its nodes goes to stderr.
+# PROBE_TRIES failures stop here.
+PROBE_TRIES=3
+probe_ok=0
+for ((try = 1; try <= PROBE_TRIES; try++)); do
+  if timeout -k 10s 5m "${SRUN[@]}" -v --label bash -c "$PROBE" > "$RUN_DIR/numa_binding.raw" 2>&1; then
+    probe_ok=1
+    break
+  fi
+  warn "binding probe try $try of $PROBE_TRIES failed at $(date +%T); srun output, then Slurm's view:"
   cat "$RUN_DIR/numa_binding.raw" >&2
-  die "binding probe failed: srun could not start every rank. Nothing was run (rundir $RUN_DIR)."
-fi
+  timeout 30s squeue --steps -j "$SLURM_JOB_ID" >&2
+  timeout 30s scontrol show job -d "$SLURM_JOB_ID" >&2
+  timeout 30s sinfo -N -n "${SLURM_JOB_NODELIST:-}" -o "%N %T %E" >&2
+  [ "$try" -eq "$PROBE_TRIES" ] || sleep 60
+done
+[ "$probe_ok" -eq 1 ] || die "binding probe failed $PROBE_TRIES times: srun could not start every rank. Nothing was run (rundir $RUN_DIR)."
 sed -n -E 's/^ *([0-9]+): /\1: /p' "$RUN_DIR/numa_binding.raw" | sort -n > "$RUN_DIR/numa_binding.txt"
 [ "$(wc -l < "$RUN_DIR/numa_binding.txt")" -eq "$NTASKS" ] || die "binding probe returned $(wc -l < "$RUN_DIR/numa_binding.txt") of $NTASKS ranks"
 
