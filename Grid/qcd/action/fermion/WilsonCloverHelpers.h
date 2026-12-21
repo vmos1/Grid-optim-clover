@@ -298,6 +298,53 @@ public:
 
 ////////////////////////////////////////////////////////
 
+// The legs of the hopping sum for HopMooeeSiteInt / Ext below, as in the generic
+// kernels of WilsonKernels: one leg local to the rank (counting those that are not),
+// one leg from the halo, and the eight of them in the order of the plain and of
+// the daggered kernel.
+#define CLOVER_HOP_LEG_INT(Dir,spProj,Recon)				\
+  SE = st.GetEntry(ptype, Dir, sF);					\
+  if (SE->_is_local) {							\
+    int perm= SE->_permute;						\
+    auto tmp = coalescedReadPermute(in[SE->_offset],ptype,perm,lane);	\
+    spProj(chi,tmp);							\
+    Impl::multLink(Uchi, U[sU], chi, Dir, SE, st);			\
+    Recon(result, Uchi);						\
+  } else {								\
+    nonlocal++;								\
+  }									\
+  acceleratorSynchronise();
+
+#define CLOVER_HOP_LEG_EXT(Dir,spProj,Recon)			\
+  SE = st.GetEntry(ptype, Dir, sF);				\
+  if (!SE->_is_local ) {					\
+    auto chi = coalescedRead(buf[SE->_offset],lane);		\
+    Impl::multLink(Uchi, U[sU], chi, Dir, SE, st);		\
+    Recon(result, Uchi);					\
+    nmu++;							\
+  }								\
+  acceleratorSynchronise();
+
+#define CLOVER_HOP_LEGS(LEG)			\
+  LEG(Xm,spProjXp,accumReconXp);		\
+  LEG(Ym,spProjYp,accumReconYp);		\
+  LEG(Zm,spProjZp,accumReconZp);		\
+  LEG(Tm,spProjTp,accumReconTp);		\
+  LEG(Xp,spProjXm,accumReconXm);		\
+  LEG(Yp,spProjYm,accumReconYm);		\
+  LEG(Zp,spProjZm,accumReconZm);		\
+  LEG(Tp,spProjTm,accumReconTm);
+
+#define CLOVER_HOP_LEGS_DAG(LEG)		\
+  LEG(Xp,spProjXp,accumReconXp);		\
+  LEG(Yp,spProjYp,accumReconYp);		\
+  LEG(Zp,spProjZp,accumReconZp);		\
+  LEG(Tp,spProjTp,accumReconTp);		\
+  LEG(Xm,spProjXm,accumReconXm);		\
+  LEG(Ym,spProjYm,accumReconYm);		\
+  LEG(Zm,spProjZm,accumReconZm);		\
+  LEG(Tm,spProjTm,accumReconTm);
+
 template<class Impl> class CompactWilsonCloverHelpers {
 public:
 
@@ -646,6 +693,137 @@ public:
 #endif
   }
 
+#if defined(GRID_CUDA) || defined(GRID_HIP)
+  ////////////////////////////////////////////////////////////////////
+  // Hopping term with the clover term applied before the result is written.
+  //   HopThenMooee:  out = (clover block of the site) (hopping sum)
+  //   MooeeMinusHop: out = (clover block of the site) site_in - (hopping sum)
+  // Two kernels, as for the hopping term with overlapped comms. The interior
+  // kernel sums the legs that are local to the rank; a site with no other leg
+  // is finished there, the others get the bare partial sum. The exterior kernel
+  // adds the halo legs of those and finishes them. Per site the hopping sum is
+  // that of WilsonKernels::GenericDhopSiteInt / Ext (and Dag) and the clover
+  // product that of MooeeKernel_gpu, so the result is that of the separate calls.
+  ////////////////////////////////////////////////////////////////////
+  enum { HopThenMooee = 0, MooeeMinusHop = 1 };
+
+  // res = (clover block of site sU) in_t
+  template<class CalcSpinor, class DiagonalView, class TriangleView>
+  static accelerator_inline void MooeeSite(CalcSpinor&       res,
+                                           const CalcSpinor& in_t,
+                                           DiagonalView&     diagonal_v,
+                                           TriangleView&     triangle_v,
+                                           int               sU) {
+    auto diagonal_t = diagonal_v(sU);
+    auto triangle_t = triangle_v(sU);
+    for(int block=0; block<Nhs; block++) {
+      int s_start = block*Nhs;
+      for(int i=0; i<Nred; i++) {
+        int si = s_start + i/Nc, ci = i%Nc;
+        res()(si)(ci) = diagonal_t()(block)(i) * in_t()(si)(ci);
+        for(int j=0; j<Nred; j++) {
+          if (j == i) continue;
+          int sj = s_start + j/Nc, cj = j%Nc;
+          res()(si)(ci) = res()(si)(ci) + triangle_elem(triangle_t, block, i, j) * in_t()(sj)(cj);
+        };
+      };
+    };
+  }
+
+  // Writes site sF given its complete hopping sum
+  template<class CalcSpinor, class DiagonalView, class TriangleView>
+  static accelerator_inline void HopMooeeFinish(int               mode,
+                                                const CalcSpinor& hop,
+                                                int               sF,
+                                                int               sU,
+                                                FermionFieldView& site_in,
+                                                FermionFieldView& out,
+                                                DiagonalView&     diagonal_v,
+                                                TriangleView&     triangle_v,
+                                                int               lane) {
+    CalcSpinor res;
+    if (mode == HopThenMooee) {
+      MooeeSite(res, hop, diagonal_v, triangle_v, sU);
+      coalescedWrite(out[sF], res, lane);
+    } else {
+      CalcSpinor in_t = coalescedRead(site_in[sF], lane);
+      MooeeSite(res, in_t, diagonal_v, triangle_v, sU);
+      coalescedWrite(out[sF], res - hop, lane);
+    }
+  }
+
+  template<bool Dag, class DiagonalView, class TriangleView>
+  static accelerator_inline void HopMooeeSiteInt(int                    mode,
+                                                 StencilView&           st,
+                                                 DoubledGaugeFieldView& U,
+                                                 SiteHalfSpinor*        buf,
+                                                 int                    sF,
+                                                 int                    sU,
+                                                 const FermionFieldView& in,
+                                                 FermionFieldView&      site_in,
+                                                 FermionFieldView&      out,
+                                                 DiagonalView&          diagonal_v,
+                                                 TriangleView&          triangle_v) {
+    typedef decltype(coalescedRead(buf[0])) calcHalfSpinor;
+    typedef decltype(coalescedRead(in[0]))  calcSpinor;
+    const int Nsimd = SiteHalfSpinor::Nsimd();
+    const int lane=acceleratorSIMTlane(Nsimd);
+
+    calcHalfSpinor chi;
+    calcHalfSpinor Uchi;
+    calcSpinor result;
+    StencilEntry *SE;
+    int ptype;
+    int nonlocal=0;
+    result=Zero();
+    if (Dag) {
+      CLOVER_HOP_LEGS_DAG(CLOVER_HOP_LEG_INT);
+    } else {
+      CLOVER_HOP_LEGS(CLOVER_HOP_LEG_INT);
+    }
+    if (nonlocal) {
+      coalescedWrite(out[sF], result, lane);
+    } else {
+      HopMooeeFinish(mode, result, sF, sU, site_in, out, diagonal_v, triangle_v, lane);
+    }
+  }
+
+  template<bool Dag, class DiagonalView, class TriangleView>
+  static accelerator_inline void HopMooeeSiteExt(int                    mode,
+                                                 StencilView&           st,
+                                                 DoubledGaugeFieldView& U,
+                                                 SiteHalfSpinor*        buf,
+                                                 int                    sF,
+                                                 int                    sU,
+                                                 const FermionFieldView& in,
+                                                 FermionFieldView&      site_in,
+                                                 FermionFieldView&      out,
+                                                 DiagonalView&          diagonal_v,
+                                                 TriangleView&          triangle_v) {
+    typedef decltype(coalescedRead(buf[0])) calcHalfSpinor;
+    typedef decltype(coalescedRead(in[0]))  calcSpinor;
+    const int Nsimd = SiteHalfSpinor::Nsimd();
+    const int lane=acceleratorSIMTlane(Nsimd);
+
+    calcHalfSpinor Uchi;
+    calcSpinor result;
+    StencilEntry *SE;
+    int ptype;
+    int nmu=0;
+    result=Zero();
+    if (Dag) {
+      CLOVER_HOP_LEGS_DAG(CLOVER_HOP_LEG_EXT);
+    } else {
+      CLOVER_HOP_LEGS(CLOVER_HOP_LEG_EXT);
+    }
+    if (nmu) {
+      auto out_t = coalescedRead(out[sF], lane);
+      out_t = out_t + result;
+      HopMooeeFinish(mode, out_t, sF, sU, site_in, out, diagonal_v, triangle_v, lane);
+    }
+  }
+#endif
+
   static void Invert(const CloverDiagonalField& diagonal,
                      const CloverTriangleField& triangle,
                      CloverDiagonalField&       diagonalInv,
@@ -895,5 +1073,10 @@ public:
     pickCheckerboard(Odd,  odd,  full);
   }
 };
+
+#undef CLOVER_HOP_LEG_INT
+#undef CLOVER_HOP_LEG_EXT
+#undef CLOVER_HOP_LEGS
+#undef CLOVER_HOP_LEGS_DAG
 
 NAMESPACE_END(Grid);

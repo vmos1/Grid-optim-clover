@@ -91,6 +91,23 @@ public:
     axpy(out,-1.0,sub,out);
   }
 
+  // out = (Mooee - Meooe MooeeInv Meooe) in, the operator of SchurDiagMooeeOperator, and
+  // its dagger. tmp is scratch on the other checkerboard; in, tmp and out are three
+  // different fields. An operator that can apply Mooee and MooeeInv inside its hopping
+  // term can override these.
+  virtual  void MpcDiagMooee    (const Field &in, Field &tmp, Field &out) {
+    Meooe(in,tmp);
+    MooeeInv(tmp,out);
+    Meooe(out,tmp);
+    MooeeSub(in,tmp,out);
+  }
+  virtual  void MpcDagDiagMooee (const Field &in, Field &tmp, Field &out) {
+    MeooeDag(in,tmp);
+    MooeeInvDag(tmp,out);
+    MeooeDag(out,tmp);
+    MooeeDagSub(in,tmp,out);
+  }
+
   //////////////////////////////////////////////////////////////////////
   // Copy of this operator on grids whose communicator is split into
   // partitions of MPI layout mpi_split. Collective over the full

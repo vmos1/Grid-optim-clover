@@ -209,6 +209,165 @@ void CompactWilsonCloverFermion<Impl, CloverHelpers>::MooeeDagSub(const FermionF
   MooeeSub(in, sub, out); // blocks are hermitian
 }
 
+// Mooee - Meooe MooeeInv Meooe. With HopMooeeFused two hopping terms that apply the
+// clover term themselves, with the intermediate in tmp; otherwise the four calls.
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::MpcDiagMooee(const FermionField& in, FermionField& tmp, FermionField& out) {
+  if(HopMooeeFused(in)) {
+    MooeeInvMeooe(in, tmp, DaggerNo);
+    MooeeSubMeooe(in, tmp, out, DaggerNo);
+  } else {
+    Meooe(in, tmp);
+    MooeeInv(tmp, out);
+    Meooe(out, tmp);
+    MooeeSub(in, tmp, out);
+  }
+}
+
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::MpcDagDiagMooee(const FermionField& in, FermionField& tmp, FermionField& out) {
+  if(HopMooeeFused(in)) {
+    MooeeInvMeooe(in, tmp, DaggerYes);
+    MooeeSubMeooe(in, tmp, out, DaggerYes);
+  } else {
+    MeooeDag(in, tmp);
+    MooeeInvDag(tmp, out);
+    MeooeDag(out, tmp);
+    MooeeDagSub(in, tmp, out);
+  }
+}
+
+// The fused kernels hold the arithmetic of the generic hopping kernels with overlapped
+// comms and of the device clover kernel, so they stand in for the separate calls only
+// where those are what runs: an accelerator build, a checkerboarded field, periodic or
+// antiperiodic boundaries. HASEN_GRID_FUSE_HOP_CLOVER=0 keeps the separate calls.
+template<class Impl, class CloverHelpers>
+bool CompactWilsonCloverFermion<Impl, CloverHelpers>::HopMooeeFused(const FermionField& in) const {
+#if (defined(GRID_CUDA) || defined(GRID_HIP)) && defined(GRID_OMP)
+  static const bool enabled = [](){ const char *e = getenv("HASEN_GRID_FUSE_HOP_CLOVER"); return !(e && e[0]=='0'); }();
+  return enabled
+      && in.Grid()->_isCheckerBoarded
+      && !fixedBoundaries
+      && (WilsonKernelsStatic::Comms == WilsonKernelsStatic::CommsAndCompute)
+      && (WilsonKernelsStatic::Opt   == WilsonKernelsStatic::OptGeneric);
+#else
+  return false;
+#endif
+}
+
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::MooeeInvMeooe(const FermionField& in, FermionField& out, int dag) {
+  GRID_ASSERT(HopMooeeFused(in));
+  if(in.Checkerboard() == Odd) {
+    HopMooeeInternal(CompactHelpers::HopThenMooee, in, in, out, DiagonalInvEven, TriangleInvEven, dag);
+  } else {
+    HopMooeeInternal(CompactHelpers::HopThenMooee, in, in, out, DiagonalInvOdd, TriangleInvOdd, dag);
+  }
+}
+
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::MooeeSubMeooe(const FermionField& in, const FermionField& x, FermionField& out, int dag) {
+  GRID_ASSERT(HopMooeeFused(in));
+  GRID_ASSERT(x.Checkerboard() != in.Checkerboard());
+  if(in.Checkerboard() == Odd) {
+    HopMooeeInternal(CompactHelpers::MooeeMinusHop, x, in, out, DiagonalOdd, TriangleOdd, dag);
+  } else {
+    HopMooeeInternal(CompactHelpers::MooeeMinusHop, x, in, out, DiagonalEven, TriangleEven, dag);
+  }
+}
+
+// The sequence of WilsonFermion::DhopInternalOverlappedComms, with the interior kernel
+// launched before the comms, and the kernels of CompactWilsonCloverHelpers.
+template<class Impl, class CloverHelpers>
+void CompactWilsonCloverFermion<Impl, CloverHelpers>::HopMooeeInternal(int                        mode,
+                                                                      const FermionField&        hop_in,
+                                                                      const FermionField&        site_in,
+                                                                      FermionField&              out,
+                                                                      const CloverDiagonalField& diagonal,
+                                                                      const CloverTriangleField& triangle,
+                                                                      int                        dag) {
+#if defined(GRID_CUDA) || defined(GRID_HIP)
+  GRID_ASSERT((dag == DaggerNo) || (dag == DaggerYes));
+  GRID_ASSERT(hop_in.Checkerboard() == Odd || hop_in.Checkerboard() == Even);
+  conformable(hop_in.Grid(), this->_cbgrid);
+  conformable(hop_in.Grid(), out.Grid());
+
+  // As DhopEO (odd to even) and DhopOE (even to odd)
+  const bool from_odd = (hop_in.Checkerboard() == Odd);
+  StencilImpl&       st = from_odd ? this->StencilOdd : this->StencilEven;
+  DoubledGaugeField& U  = from_odd ? this->UmuEven    : this->UmuOdd;
+  out.Checkerboard()    = from_odd ? Even : Odd;
+  GRID_ASSERT(diagonal.Checkerboard() == out.Checkerboard());
+  GRID_ASSERT(triangle.Checkerboard() == out.Checkerboard());
+  if(mode == CompactHelpers::MooeeMinusHop) {
+    GRID_ASSERT(site_in.Checkerboard() == out.Checkerboard());
+  }
+
+  Compressor compressor(dag);
+  const uint64_t Nsite = U.oSites();
+  std::vector<std::vector<CommsRequest_t> > requests;
+  st.Prepare();
+  st.HaloGather(hop_in, compressor);
+
+  // Interior: not waited for
+  {
+    autoView(U_v,        U,        AcceleratorRead);
+    autoView(in_v,       hop_in,   AcceleratorRead);
+    autoView(site_v,     site_in,  AcceleratorRead);
+    autoView(out_v,      out,      AcceleratorWrite);
+    autoView(st_v,       st,       AcceleratorRead);
+    autoView(diagonal_v, diagonal, AcceleratorRead);
+    autoView(triangle_v, triangle, AcceleratorRead);
+    auto buf = st.CommBuf();
+    if (dag == DaggerYes) {
+      accelerator_forNB(ss, Nsite, Simd::Nsimd(), {
+        CompactHelpers::template HopMooeeSiteInt<true>(mode, st_v, U_v, buf, ss, ss, in_v, site_v, out_v, diagonal_v, triangle_v);
+      });
+    } else {
+      accelerator_forNB(ss, Nsite, Simd::Nsimd(), {
+        CompactHelpers::template HopMooeeSiteInt<false>(mode, st_v, U_v, buf, ss, ss, in_v, site_v, out_v, diagonal_v, triangle_v);
+      });
+    }
+  }
+
+  st.CommunicateBegin(requests);
+  st.CommsMergeSHM(compressor);
+  st.CommunicateComplete(requests);
+  st.CommsMerge(compressor);
+
+  // Exterior: the sites with a leg off the rank
+  {
+    autoView(U_v,        U,        AcceleratorRead);
+    autoView(in_v,       hop_in,   AcceleratorRead);
+    autoView(site_v,     site_in,  AcceleratorRead);
+    autoView(out_v,      out,      AcceleratorWrite);
+    autoView(st_v,       st,       AcceleratorRead);
+    autoView(diagonal_v, diagonal, AcceleratorRead);
+    autoView(triangle_v, triangle, AcceleratorRead);
+    auto buf = st.CommBuf();
+    acceleratorFenceComputeStream();
+    const uint64_t sz = st.surface_list.size();
+    if (sz > 0) {
+      auto ptr = &st.surface_list[0];
+      if (dag == DaggerYes) {
+        accelerator_forNB(ss, sz, Simd::Nsimd(), {
+          int sF = ptr[ss];
+          CompactHelpers::template HopMooeeSiteExt<true>(mode, st_v, U_v, buf, sF, sF, in_v, site_v, out_v, diagonal_v, triangle_v);
+        });
+      } else {
+        accelerator_forNB(ss, sz, Simd::Nsimd(), {
+          int sF = ptr[ss];
+          CompactHelpers::template HopMooeeSiteExt<false>(mode, st_v, U_v, buf, sF, sF, in_v, site_v, out_v, diagonal_v, triangle_v);
+        });
+      }
+    }
+    accelerator_barrier();
+  }
+#else
+  GRID_ASSERT(0);
+#endif
+}
+
 template<class Impl, class CloverHelpers>
 void CompactWilsonCloverFermion<Impl, CloverHelpers>::Mdir(const FermionField& in, FermionField& out, int dir, int disp) {
   DhopDir(in, out, dir, disp);
