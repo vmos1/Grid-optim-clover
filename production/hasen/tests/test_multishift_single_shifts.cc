@@ -16,6 +16,11 @@
 // distance |x_s - x_s(REF)| / |x_s(REF)|; per solver the time of --nrep solves (the first solve of
 // MIXED and SINGLE is a warm-up and not timed; REF is solved once). The solution fields are zeroed
 // before each solver, so a shift a solver left untouched shows a residual of 1.
+// Then SINGLE's fused kernels (FUSED lines): InnerProductNormShift and ShiftUpdatesAxpyNorm on
+// noise fields against the Lattice calls they replace, and the whole solve with each of the
+// solver's three switches off against the solve above. Every difference must be exactly zero
+// (--require-exact 0: reported, not judged; for a build whose compiler may contract the fused
+// and the separate expressions differently).
 // Then SINGLE alone on cases off the production path (CASE lines):
 //   tolerances  the lowest shift at 1e-6 and the others alternating tol and 100 tol, so that the
 //               lowest shift stops before shifted ones
@@ -32,6 +37,7 @@
 //   test_multishift_single_shifts --grid 16.16.16.48 --mpi 1.1.2.2 --cfg <lime> [--mass -0.205]
 //       [--csw 1.24930970916466] [--lo 1e-4] [--hi 100] [--degree 12] [--tol 1e-9]
 //       [--update-freq 50] [--nrep 3] [--xtol 1e-5] [--stout-rho 0.125] [--stout-nsmear 1]
+//       [--require-exact 1]
 // --cfg (a NERSC or LIME gauge configuration) is required.
 
 #include <Grid/Grid.h>
@@ -98,6 +104,7 @@ int main(int argc, char **argv)
     const double xtol = arg_double(argc, argv, "--xtol", 1.0e-5);
     const double stout_rho = arg_double(argc, argv, "--stout-rho", 0.125);
     const int stout_nsmear = arg_int(argc, argv, "--stout-nsmear", 1);
+    const bool require_exact = arg_int(argc, argv, "--require-exact", 1) != 0;
     const int maxit = 20000;
 
     // ---- grids: as the driver builds them ----
@@ -271,6 +278,121 @@ int main(int argc, char **argv)
         std::cout << "TIME SINGLE per solve " << t << " s, loop iterations " << single.IterationsToComplete
                   << ", refinement " << single.RefineIterations << " iterations on " << single.ShiftsRefined
                   << " shifts" << std::endl;
+    }
+
+    // ---- SINGLE's fused kernels against the Lattice calls they replace: must be bit for bit ----
+    // x still holds SINGLE's solutions (every switch at its default).
+    {
+      using namespace ConjugateGradientMultiShiftSingleShiftsSupport;
+      bool exact = true;
+      GridParallelRNG pRNGF(&GridF);
+      pRNGF.SeedFixedIntegers(std::vector<int>({5, 6, 7, 8}));
+      LatticeFermionF fullF(&GridF), diffF(&RBGridF);
+      auto noise = [&](LatticeFermionF &f) {
+        gaussian(pRNGF, fullF);
+        pickCheckerboard(Odd, f, fullF);
+      };
+      auto dist = [&](const LatticeFermionF &a, const LatticeFermionF &b) {
+        diffF = a - b;
+        return norm2(diffF);
+      };
+      if (boss) std::cout << std::scientific << std::setprecision(17);
+
+      // the inner products and the shift
+      {
+        LatticeFermionF p(&RBGridF), mmpA(&RBGridF), mmpB(&RBGridF);
+        noise(p);
+        noise(mmpA);
+        mmpB = mmpA;
+        const RealD shift = 0.37;
+        const ComplexD ipA = innerProduct(p, mmpA);
+        const RealD nA = norm2(p);
+        axpy(mmpA, shift, p, mmpA);
+        ComplexD ipB;
+        RealD nB;
+        InnerProductNormShift(ipB, nB, shift, p, mmpB);
+        const double dfield = dist(mmpA, mmpB);
+        const bool ok = (ipA == ipB) && (nA == nB) && (dfield == 0.0);
+        exact = exact && ok;
+        if (boss)
+          std::cout << "FUSED inner ip=" << ipA << " fused-ip diff=" << (ipB - ipA) << " norm=" << nA
+                    << " fused-norm diff=" << (nB - nA) << " field |diff|^2=" << dfield
+                    << (ok ? " (exact)" : " DIFFERENT") << std::endl;
+      }
+
+      // the updates of m shifts and of the residual; 17 takes two chunks
+      for (int m : {1, 4, 12, 17}) {
+        std::vector<LatticeFermionF> pA(m, &RBGridF), xA(m, &RBGridF), pB(m, &RBGridF), xB(m, &RBGridF);
+        LatticeFermionF rA(&RBGridF), rB(&RBGridF), mmp(&RBGridF);
+        std::vector<RealD> zr(m), ap(m), bx(m);
+        std::vector<int> newp(m);
+        std::vector<LatticeFermionF *> pp(m), xp(m);
+        for (int j = 0; j < m; j++) {
+          noise(pA[j]);
+          noise(xA[j]);
+          pB[j] = pA[j];
+          xB[j] = xA[j];
+          zr[j] = 0.9 - 0.03 * j;
+          ap[j] = 0.2 + 0.011 * j;
+          bx[j] = -(0.5 + 0.021 * j);
+          newp[j] = (j != 0);
+          pp[j] = &pB[j];
+          xp[j] = &xB[j];
+        }
+        noise(rA);
+        noise(mmp);
+        rB = rA;
+        const RealD br = -0.731;
+        for (int j = 0; j < m; j++)
+          if (newp[j]) axpby(pA[j], zr[j], ap[j], rA, pA[j]);
+        for (int j = 0; j < m; j++) axpy(xA[j], bx[j], pA[j], xA[j]);
+        const RealD cA = axpy_norm(rA, br, mmp, rA);
+        const RealD cB = ShiftUpdatesAxpyNorm(pp, xp, zr, ap, bx, newp, rB, br, mmp);
+        double dp = 0, dx = 0;
+        for (int j = 0; j < m; j++) {
+          dp = std::max(dp, (double)dist(pA[j], pB[j]));
+          dx = std::max(dx, (double)dist(xA[j], xB[j]));
+        }
+        const double dr = dist(rA, rB);
+        const bool ok = (cA == cB) && (dp == 0.0) && (dx == 0.0) && (dr == 0.0);
+        exact = exact && ok;
+        if (boss)
+          std::cout << "FUSED updates m=" << m << " norm=" << cA << " fused-norm diff=" << (cB - cA)
+                    << " largest |diff|^2: directions=" << dp << " increments=" << dx << " residual=" << dr
+                    << (ok ? " (exact)" : " DIFFERENT") << std::endl;
+      }
+
+      // the whole solve with each switch off, and with all three off, against SINGLE above
+      const char *arm_name[4] = {"inner-products-off", "shift-updates-off", "refine-residual-on", "all-off"};
+      for (int arm = 0; arm < 4; arm++) {
+        ConjugateGradientMultiShiftSingleShifts<LatticeFermion, LatticeFermionF> plain(
+            maxit, PowerNegHalf, &RBGridF, Mpc_f, update_freq);
+        if (arm == 0 || arm == 3) plain.FuseInnerProducts = false;
+        if (arm == 1 || arm == 3) plain.FuseShiftUpdates = false;
+        if (arm == 2 || arm == 3) plain.RefineCGTrueResidual = true;
+        std::vector<LatticeFermion> y(nshift, &RBGrid_);
+        clear(y);
+        const double t0 = usecond();
+        for (int i = 0; i < nrep; i++) plain(Mpc, src, y);
+        const double t = (usecond() - t0) / 1.0e6 / nrep;
+        double worst = 0;
+        for (int s = 0; s < nshift; s++) {
+          r = y[s] - x[s];
+          worst = std::max(worst, (double)norm2(r));
+        }
+        const bool ok = (worst == 0.0);
+        exact = exact && ok;
+        if (boss)
+          std::cout << "FUSED solve " << arm_name[arm] << " largest |x - x(SINGLE)|^2=" << worst
+                    << " loop iterations=" << plain.IterationsToComplete << " refinement iterations="
+                    << plain.RefineIterations << " per solve " << std::setprecision(6) << t << " s"
+                    << std::setprecision(17) << (ok ? " (exact)" : " DIFFERENT") << std::endl;
+      }
+      if (boss) std::cout << std::setprecision(6);
+      if (require_exact) pass = pass && exact;
+      if (boss)
+        std::cout << "CHECK FUSED " << (exact ? "exact" : "DIFFERENT")
+                  << (require_exact ? "" : " (not judged)") << std::endl;
     }
 
     // ---- cases off the production path, SINGLE only ----

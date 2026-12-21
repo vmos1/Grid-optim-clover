@@ -945,6 +945,13 @@ int main(int argc, char **argv) {
   //                           ConjugateGradientMultiShiftSingleShifts (shift fields in single
   //                           precision too). Both return every shift at a double-precision true
   //                           residual at or below the force tolerance.
+  // Three switches of that solver, default 1 (unset or empty); 0 = the Lattice calls or the
+  // extra operator application each one replaces, for comparison. Same solutions either way.
+  //   HASEN_GRID_MSHIFT_FUSE_INNER    the two inner products of an iteration and the shift of
+  //                           the matrix result in one pass
+  //   HASEN_GRID_MSHIFT_FUSE_UPDATES  the updates of all shifts and of the residual in one kernel
+  //   HASEN_GRID_MSHIFT_REFINE_LEAN   the refinement CGs do not end with a single-precision
+  //                           true residual (the double-precision one is computed next)
   // The OneFlavourRationalParams slots mdtolerance (1e-6), BoundsCheckFreq (100) and
   // BoundsCheckTol (1e-4) below are not read by these actions.
   const int rat_degree_md = HasenHMC::detail::env_int("RAT_DEGREE_MD", rat_degree);
@@ -954,6 +961,9 @@ int main(int argc, char **argv) {
   const RealD rat_bc_tol = HasenHMC::detail::env_real("RAT_BOUNDS_CHECK_TOL", 1e-6);
   const bool rat_bc_abort = HasenHMC::detail::env_switch("RAT_BOUNDS_CHECK_ABORT");
   const bool rat_md_single_shifts = HasenHMC::detail::env_switch("HASEN_GRID_STRANGE_SINGLE_SHIFTS");
+  const bool rat_md_fuse_inner = HasenDefaultOnSwitch("HASEN_GRID_MSHIFT_FUSE_INNER");
+  const bool rat_md_fuse_updates = HasenDefaultOnSwitch("HASEN_GRID_MSHIFT_FUSE_UPDATES");
+  const bool rat_md_refine_lean = HasenDefaultOnSwitch("HASEN_GRID_MSHIFT_REFINE_LEAN");
   if (rat_degree_md < 1 || rat_bc_freq < 0 || !(cg_tol_strange_md > 0.0) || !(rat_bc_tol > 0.0)) {
     std::cerr << "RAT_DEGREE_MD=" << rat_degree_md << " RAT_BOUNDS_CHECK_FREQ=" << rat_bc_freq
               << " TUNE_CG_TOL_STRANGE_MD=" << cg_tol_strange_md << " RAT_BOUNDS_CHECK_TOL="
@@ -964,7 +974,9 @@ int main(int argc, char **argv) {
             << " degree_md=" << rat_degree_md << " tol_action=" << cg_tol_strange
             << " tol_md=" << cg_tol_strange_md << " bounds_check_freq=" << rat_bc_freq
             << " bounds_check_tol=" << rat_bc_tol << " bounds_check_abort=" << rat_bc_abort
-            << " md_single_shifts=" << rat_md_single_shifts << std::endl;
+            << " md_single_shifts=" << rat_md_single_shifts << " fuse_inner=" << rat_md_fuse_inner
+            << " fuse_updates=" << rat_md_fuse_updates << " refine_lean=" << rat_md_refine_lean
+            << std::endl;
   OneFlavourSchurRationalExtras strange_x;
   strange_x.md_degree = rat_degree_md;
   strange_x.md_tolerance = cg_tol_strange_md;
@@ -972,6 +984,9 @@ int main(int argc, char **argv) {
   strange_x.bounds_check_tol = rat_bc_tol;
   strange_x.bounds_check_abort = rat_bc_abort;
   strange_x.md_single_shifts = rat_md_single_shifts;
+  strange_x.md_fuse_inner_products = rat_md_fuse_inner;
+  strange_x.md_fuse_shift_updates = rat_md_fuse_updates;
+  strange_x.md_refine_cg_true_residual = !rat_md_refine_lean;
   OneFlavourRationalParams strange_rat(rat_lo, rat_hi, cg_max, cg_tol_strange, rat_degree, 64, 100, 1e-6, 1e-4);
   // FermOp template args must be the compact operator types (defaults are the
   // non-compact WilsonCloverFermion).  The action body is operator-generic.

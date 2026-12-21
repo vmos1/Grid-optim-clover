@@ -58,6 +58,10 @@ struct OneFlavourSchurRationalExtras {
   bool  md_single_shifts = false;   // force multishift (the mixed-precision action only): false
                                     // ConjugateGradientMultiShiftMixedPrec, true
                                     // ConjugateGradientMultiShiftSingleShifts
+  // Members of ConjugateGradientMultiShiftSingleShifts of the same names, at their defaults
+  bool  md_fuse_inner_products = true;
+  bool  md_fuse_shift_updates = true;
+  bool  md_refine_cg_true_residual = false;
 };
 
 // Run-time spectral bounds check, modelled on Grid's HighBoundCheck and
