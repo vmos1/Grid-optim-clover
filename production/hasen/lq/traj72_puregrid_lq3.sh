@@ -54,8 +54,10 @@
 #                    geometry check below refuses the driver's defaults)
 #   WS               workspace root (inputs/, runs/), default /lustre2/nplqcd/vayyar/grid_qcd
 #
-# Output: runs/<YYYY_M_D>_<RUN>/ with hmc.log, ckpt/ and numa_binding.txt. Line 1 of hmc.log is the
-# ENV line (TRAJ72_PUREGRID), then GRID_HASH, BIN_PATH, NUMA, CMD and LAUNCH. Refuses to overwrite.
+# Output: runs/<YYYY_M_D>_<RUN>/ with hmc.log, ckpt/ and numa_binding.txt; when that name is taken
+# (another run of the same RUN started that day), the first free of _b, _c, ... _h is appended.
+# Line 1 of hmc.log is the ENV line (TRAJ72_PUREGRID), then GRID_HASH, BIN_PATH, NUMA, CMD and
+# LAUNCH. Never overwrites.
 # =============================================================================
 set -o pipefail
 
@@ -381,9 +383,22 @@ fi
 export N_TRAJ=$G_NTRAJ
 
 # ---- 10. Run directory and checkpoints (on Lustre, inside the run dir) --------------------------
-RUN_DIR=$ROOT/runs/${DATE_TAG}_${RUN}
-[ -e "$RUN_DIR" ] && die "run directory already exists, refusing to overwrite: $RUN_DIR"
-mkdir "$RUN_DIR" || die "cannot create $RUN_DIR"
+# The first free name of runs/<date>_<RUN>, then _b to _h appended. mkdir claims a name atomically,
+# so two jobs starting at once cannot take the same one; a failure on a name that does not exist
+# (permissions, filesystem) stops here.
+RUN_BASE=$ROOT/runs/${DATE_TAG}_${RUN}
+RUN_DIR=
+for sfx in "" _b _c _d _e _f _g _h; do
+  if mkdir "$RUN_BASE$sfx" 2>/dev/null; then
+    RUN_DIR=$RUN_BASE$sfx
+    break
+  fi
+  [ -e "$RUN_BASE$sfx" ] || die "cannot create $RUN_BASE$sfx"
+done
+[ -n "$RUN_DIR" ] || die "$RUN_BASE and $RUN_BASE with _b to _h appended all exist"
+[ "$RUN_DIR" = "$RUN_BASE" ] || echo "$RUN_BASE exists; this run is $RUN_DIR"
+# A fresh chain is named after its first run directory; a resumed one keeps its name.
+[ "$MODE" = resume ] || CHAIN=${RUN_DIR##*/}
 mkdir "$RUN_DIR/ckpt" || die "cannot create $RUN_DIR/ckpt"
 LOG=$RUN_DIR/hmc.log
 if [ "$MODE" = resume ]; then
