@@ -30,7 +30,7 @@
 // HasenDefaultOnSwitch(name): the five default-on fast paths, HASEN_GRID_PADDED_SMEAR,
 // HASEN_GRID_STOUT_SITE_KERNELS, HASEN_GRID_FS_STENCIL, HASEN_GRID_FAST_LINKS,
 // HASEN_GRID_FUSED_CLOVER_BUILD: unset, empty or 1 = the fast path; 0 = Grid's stock code for the
-// same step (for comparison).
+// same step (for comparison). The HMC driver reads its HASEN_GRID_MSHIFT_* switches with it too.
 // Each caller reads its switch once (function-local static).
 #include <Grid/GridCore.h>
 #include <cstdlib>

@@ -207,6 +207,21 @@ public:
 
   void MooeeDagSub(const FermionField& in, const FermionField& sub, FermionField& out) override;
 
+  void MpcDiagMooee(const FermionField& in, FermionField& tmp, FermionField& out) override;
+
+  void MpcDagDiagMooee(const FermionField& in, FermionField& tmp, FermionField& out) override;
+
+  // The two halves of MpcDiagMooee with the clover term applied inside the hopping
+  // kernels, when HopMooeeFused(in) is true:
+  //   MooeeInvMeooe(in, out, dag):    out = MooeeInv Meooe in
+  //   MooeeSubMeooe(in, x, out, dag): out = Mooee in - Meooe x
+  // (MeooeDag with dag == DaggerYes). out is a different field from in and x.
+  bool HopMooeeFused(const FermionField& in) const;
+
+  void MooeeInvMeooe(const FermionField& in, FermionField& out, int dag);
+
+  void MooeeSubMeooe(const FermionField& in, const FermionField& x, FermionField& out, int dag);
+
   void Mdir(const FermionField& in, FermionField& out, int dir, int disp) override;
 
   void MdirAll(const FermionField& in, std::vector<FermionField>& out) override;
@@ -225,6 +240,17 @@ public:
                      FermionField&              out,
                      const CloverDiagonalField& diagonal,
                      const CloverTriangleField& triangle);
+
+  // One hopping term from hop_in with the clover term (diagonal, triangle) of the
+  // output checkerboard applied in its kernels; mode is HopThenMooee or MooeeMinusHop
+  // of CompactWilsonCloverHelpers.
+  void HopMooeeInternal(int                        mode,
+                        const FermionField&        hop_in,
+                        const FermionField&        site_in,
+                        FermionField&              out,
+                        const CloverDiagonalField& diagonal,
+                        const CloverTriangleField& triangle,
+                        int                        dag);
 
   // Full-volume Mooee/MooeeInv when the full-volume fields are shared scratch: each parity
   // through the half-checkerboard fields (site-local, the same numbers).

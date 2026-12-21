@@ -137,6 +137,9 @@ class OneFlavourSchurCloverRationalActionMP
       // true residual at or below the force tolerance, as below.
       ConjugateGradientMultiShiftSingleShifts<FermionField, typename ImplF::FermionField>
           msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+      msCG.FuseInnerProducts = this->extras.md_fuse_inner_products;
+      msCG.FuseShiftUpdates = this->extras.md_fuse_shift_updates;
+      msCG.RefineCGTrueResidual = this->extras.md_refine_cg_true_residual;
       clk.lap(t_setup);
       msCG(Mpc, PhiOdd, MPhi_k);
     } else {

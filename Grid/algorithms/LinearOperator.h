@@ -437,18 +437,12 @@ template<class Matrix,class Field>
       Field &tmp = _MpcTmp.Get(in.Grid());
       tmp.Checkerboard() = !in.Checkerboard();
 
-      _Mat.Meooe(in,tmp);
-      _Mat.MooeeInv(tmp,out);
-      _Mat.Meooe(out,tmp);
-      _Mat.MooeeSub(in,tmp,out);
+      _Mat.MpcDiagMooee(in,tmp,out);
     }
     virtual void MpcDag   (const Field &in, Field &out){
       Field &tmp = _MpcTmp.Get(in.Grid());
 
-      _Mat.MeooeDag(in,tmp);
-      _Mat.MooeeInvDag(tmp,out);
-      _Mat.MeooeDag(out,tmp);
-      _Mat.MooeeDagSub(in,tmp,out);
+      _Mat.MpcDagDiagMooee(in,tmp,out);
     }
 
     virtual SplitOperator<Field> *SplitClone(const Coordinate &mpi_split)

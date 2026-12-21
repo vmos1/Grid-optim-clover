@@ -680,7 +680,10 @@ public:
     accelerator_barrier();
   }
 
-  template<class compressor> int HaloGatherDir(const Lattice<vobj> &source,compressor &compress,int point,int & face_idx)
+  // faces: if given, the SIMD-direction gathers are added to the list (and launched when it is
+  // full) instead of being launched one by one; the caller launches what is left in it.
+  template<class compressor> int HaloGatherDir(const Lattice<vobj> &source,compressor &compress,int point,int & face_idx,
+					       FaceGatherSimple::ExchangeFaceList<cobj,compressor> *faces=nullptr)
   {
     int dimension    = this->_directions[point];
     int displacement = this->_distances[point];
@@ -706,7 +709,7 @@ public:
       sshift[1] = _grid->CheckerBoardShiftForCB(this->_checkerboard,dimension,shift,Odd);
       if ( sshift[0] == sshift[1] ) {
 	if (splice_dim) {
-	  auto tmp  = GatherSimd(source,dimension,shift,0x3,compress,face_idx,point);
+	  auto tmp  = GatherSimd(source,dimension,shift,0x3,compress,face_idx,point,faces);
 	  is_same_node = is_same_node && tmp;
 	} else {
 	  auto tmp  = Gather(source,dimension,shift,0x3,compress,face_idx,point);
@@ -716,8 +719,8 @@ public:
 	if(splice_dim){
 	  // if checkerboard is unfavourable take two passes
 	  // both with block stride loop iteration
-	  auto tmp1 =  GatherSimd(source,dimension,shift,0x1,compress,face_idx,point);
-	  auto tmp2 =  GatherSimd(source,dimension,shift,0x2,compress,face_idx,point);
+	  auto tmp1 =  GatherSimd(source,dimension,shift,0x1,compress,face_idx,point,faces);
+	  auto tmp2 =  GatherSimd(source,dimension,shift,0x2,compress,face_idx,point,faces);
 	  is_same_node = is_same_node && tmp1 && tmp2;
 	} else {
 	  auto tmp1 = Gather(source,dimension,shift,0x1,compress,face_idx,point);
@@ -744,10 +747,13 @@ public:
 
     // Gather all comms buffers
     int face_idx=0;
+    FaceGatherSimple::ExchangeFaceList<cobj,compressor> faces;
+    faces.nface = 0;
     for(int point = 0 ; point < this->_npoints; point++) {
       compress.Point(point);
-      HaloGatherDir(source,compress,point,face_idx);
+      HaloGatherDir(source,compress,point,face_idx,StencilFuseFaces() ? &faces : nullptr);
     }
+    compressor::Gather_plane_exchange_faces(source,faces);
     accelerator_barrier(); // All my local gathers are complete
 #ifdef NVLINK_GET
     _grid->StencilBarrier(); // He can now get mu local gather, I can get his
@@ -879,8 +885,12 @@ public:
   template<class decompressor>
   void CommsMerge(decompressor decompress,std::vector<Merge> &mm,std::vector<Decompress> &dd)
   {
-    for(int i=0;i<mm.size();i++){
-      decompressor::MergeFace(decompress,mm[i]);
+    if ( StencilFuseFaces() ) {
+      decompressor::MergeFaces(decompress,mm);
+    } else {
+      for(int i=0;i<mm.size();i++){
+	decompressor::MergeFace(decompress,mm[i]);
+      }
     }
     for(int i=0;i<dd.size();i++){
       decompressor::DecompressFace(decompress,dd[i]);
@@ -1499,7 +1509,8 @@ public:
   }
 
   template<class compressor>
-  int  GatherSimd(const Lattice<vobj> &rhs,int dimension,int shift,int cbmask,compressor &compress,int & face_idx,int point)
+  int  GatherSimd(const Lattice<vobj> &rhs,int dimension,int shift,int cbmask,compressor &compress,int & face_idx,int point,
+		  FaceGatherSimple::ExchangeFaceList<cobj,compressor> *faces=nullptr)
   {
     const int Nsimd = _grid->Nsimd();
 
@@ -1597,9 +1608,17 @@ public:
 
 	  //	  int partial = partialDirichlet;
 	  int partial = 0;
-	  compressor::Gather_plane_exchange(face_table[face_idx],rhs,
-					    spointers,dimension,sx,cbmask,
-					    compress,permute_type,partial );
+	  if ( faces ) {
+	    if ( faces->Full() ) {
+	      compressor::Gather_plane_exchange_faces(rhs,*faces);
+	      faces->nface = 0;
+	    }
+	    faces->Add(face_table[face_idx],sx*rhs.Grid()->_ostride[dimension],spointers,permute_type,compress);
+	  } else {
+	    compressor::Gather_plane_exchange(face_table[face_idx],rhs,
+					      spointers,dimension,sx,cbmask,
+					      compress,permute_type,partial );
+	  }
 	}
 	face_idx++;
 

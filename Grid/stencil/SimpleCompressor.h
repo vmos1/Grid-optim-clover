@@ -11,6 +11,19 @@ public:
 };
 
 
+// On an accelerator the SIMD-direction faces of a halo exchange are gathered by one kernel and
+// merged by one kernel (FaceGatherSimple below: Gather_plane_exchange_faces, MergeFaces).
+// HASEN_GRID_STENCIL_FUSE_FACES=0: one kernel per face. Same buffers either way.
+inline bool StencilFuseFaces(void)
+{
+#ifdef GRID_ACCELERATED
+  static const bool fuse = [](){ const char *e = getenv("HASEN_GRID_STENCIL_FUSE_FACES"); return !(e && e[0]=='0'); }();
+  return fuse;
+#else
+  return false;
+#endif
+}
+
 // Compressors will inherit buffer management policies
 // Standard comms buffer management
 class FaceGatherSimple
@@ -55,6 +68,102 @@ public:
 				  type);
     });
     rhs_v.ViewClose();
+  }
+
+  ////////////////////////////////////////////////////////////////////////////////////////
+  // The faces of one halo exchange in one kernel. A face is small, and launched face by
+  // face each gather and each merge costs a kernel launch. A list holds up to FusedFaces
+  // faces by value (table and buffer pointers, and for a gather the compressor as it is
+  // set for the face's stencil point); a kernel thread finds its face from the running
+  // totals, then does for its site what the per-face kernel does.
+  ////////////////////////////////////////////////////////////////////////////////////////
+  enum { FusedFaces = 16 };
+
+  template<class cobj,class compressor>
+  struct ExchangeFaceList {
+    int nface;
+    int start[FusedFaces+1];                       // first kernel index of each face
+    const std::pair<int,int> *table[FusedFaces];
+    int   so[FusedFaces];
+    cobj *p0[FusedFaces];
+    cobj *p1[FusedFaces];
+    int   type[FusedFaces];
+    alignas(compressor) unsigned char raw[FusedFaces*sizeof(compressor)];
+    accelerator_inline const compressor & compress(int f) const { return reinterpret_cast<const compressor *>(raw)[f]; }
+    bool Full(void) const { return nface==FusedFaces; }
+    void Add(deviceVector<std::pair<int,int> >& tbl,int _so,std::vector<cobj *> &pointers,int _type,const compressor &c)
+    {
+      GRID_ASSERT( nface < FusedFaces );
+      GRID_ASSERT( (tbl.size()&0x1)==0);
+      int f = nface;
+      if ( f==0 ) start[0]=0;
+      start[f+1] = start[f] + tbl.size()/2;
+      table[f] = &tbl[0];
+      so[f]    = _so;
+      p0[f]    = &pointers[0][0];
+      p1[f]    = &pointers[1][0];
+      type[f]  = _type;
+      memcpy(raw+f*sizeof(compressor),(const void *)&c,sizeof(compressor));
+      nface++;
+    }
+  };
+
+  template<class vobj,class cobj,class compressor>
+  static void Gather_plane_exchange_faces(const Lattice<vobj> &rhs,const ExchangeFaceList<cobj,compressor> &faces)
+  {
+    if ( faces.nface==0 ) return;
+    int num = faces.start[faces.nface];
+    auto rhs_v = rhs.View(AcceleratorRead);
+    auto rhs_p = &rhs_v[0];
+    accelerator_forNB(i, num, vobj::Nsimd(), {
+	int f = 0;
+	while ( (int)i >= faces.start[f+1] ) f++;
+	int j = (int)i - faces.start[f];
+	auto tp = faces.table[f];
+	int so = faces.so[f];
+	faces.compress(f).CompressExchange(faces.p0[f][j],faces.p1[f][j],
+					   rhs_p[so+tp[2*j  ].second],
+					   rhs_p[so+tp[2*j+1].second],
+					   faces.type[f]);
+    });
+    rhs_v.ViewClose();
+  }
+
+  template<class cobj>
+  struct MergeFaceList {
+    int nface;
+    int start[FusedFaces+1];
+    cobj *mp[FusedFaces];
+    cobj *vp0[FusedFaces];
+    cobj *vp1[FusedFaces];
+    int   type[FusedFaces];
+  };
+
+  template<class decompressor,class Merger>
+  static void MergeFaces(decompressor decompress,std::vector<Merger> &mm)
+  {
+    typedef typename std::remove_reference<decltype(mm[0].mpointer[0])>::type cobj;
+    for(int i0=0;i0<mm.size();i0+=FusedFaces){
+      MergeFaceList<cobj> faces;
+      faces.nface = 0;
+      faces.start[0] = 0;
+      for(int i=i0;i<mm.size() && faces.nface<FusedFaces;i++){
+	int f = faces.nface;
+	faces.start[f+1] = faces.start[f] + mm[i].buffer_size/2;
+	faces.mp[f]   = &mm[i].mpointer[0];
+	faces.vp0[f]  = &mm[i].vpointers[0][0];
+	faces.vp1[f]  = &mm[i].vpointers[1][0];
+	faces.type[f] = mm[i].type;
+	faces.nface++;
+      }
+      int num = faces.start[faces.nface];
+      accelerator_forNB(o,num,Merger::Nsimd,{
+	  int f = 0;
+	  while ( (int)o >= faces.start[f+1] ) f++;
+	  int k = (int)o - faces.start[f];
+	  decompress.Exchange(faces.mp[f][2*k],faces.mp[f][2*k+1],faces.vp0[f][k],faces.vp1[f][k],faces.type[f]);
+      });
+    }
   }
 
   template<class decompressor,class Decompression>
