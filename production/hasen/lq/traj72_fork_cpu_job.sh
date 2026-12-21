@@ -12,7 +12,8 @@
 #SBATCH --output=/lustre2/nplqcd/vayyar/grid_qcd/logs/traj72_fork_cpu_%j.log
 #
 # One segment of a 72^3x144 chain through traj72_puregrid_lq3.sh: 4 lq3 nodes x 12 ranks x 5 cores
-# (--mpi 3.2.2.4, local 24.36.36.36), --threads 5 --shm 2048 --dslash-asm, for up to a day. The
+# (--mpi 3.2.2.4, local 24.36.36.36), --threads 5 --shm 2048 --dslash-asm, for up to a day. Another
+# node count n takes sbatch --nodes=<n> and MPI_GEOM with 12n ranks (6 nodes: 3.2.3.4). The
 # run stops at TIMEOUT_MIN (default 1410, i.e. 23.5 h, leaving time for the start-up and the
 # summary) or after NO_METROP + N_TRAJ trajectories, whichever comes first; every completed
 # trajectory is checkpointed, so the next segment resumes from the last one.
@@ -39,7 +40,8 @@
 # GAUGE_START is not passed.
 # Optional at submission: PHASE, RUN (default lq3_l72_<phase>), TAG (suffix for the run name),
 # RESUME_FROM, RESUME_TRAJ, GAUGE_START, HMC_SEED_OFFSET, N_TRAJ, NO_METROP, MDSTEPS, TRAJL, LADDER, RAT_LO, RAT_HI,
-# RAT_DEGREE, RAT_BOUNDS_CHECK_FREQ, RAT_BOUNDS_CHECK_ABORT, TIMEOUT_MIN, HASEN_GRID_* and
+# RAT_DEGREE, RAT_BOUNDS_CHECK_FREQ, RAT_BOUNDS_CHECK_ABORT, TIMEOUT_MIN, MPI_GEOM (default
+# 3.2.2.4), HASEN_GRID_* and
 # GRID_MG_* (routes, speed-ups, multigrid blocks), BIN (default the release named below),
 # TREE_DIR (default this worktree).
 set -uo pipefail
@@ -78,6 +80,7 @@ else
   START_ENV=(GAUGE_START="${GAUGE_START:-hot}")
 fi
 T_MIN=${TIMEOUT_MIN:-1410}
+G_MPI=${MPI_GEOM:-3.2.2.4}
 
 # Nothing else may leak from the submitting shell: what the submitter set was captured above and
 # is passed explicitly below.
@@ -85,9 +88,9 @@ while read -r v; do
   unset "$v"
 done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|WCF_|CKPT_|RAT_|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|NO_METROP$|MDSTEPS$|TRAJL$|LADDER$|RESUME_FROM$|RESUME_TRAJ$|GAUGE_START$|IMPORT_CFG$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$)' || true)
 
-echo "---- ${PHASE}: ${START_ENV[*]} ${CASE_ENV[*]:-} ${USER_ENV[*]:-} ($(date +%T))"
+echo "---- ${PHASE}: MPI_GEOM=${G_MPI} ${START_ENV[*]} ${CASE_ENV[*]:-} ${USER_ENV[*]:-} ($(date +%T))"
 t0=$SECONDS
-env WS="$ROOT" BIN="$BIN" RUN="$RUN" MPI_GEOM=3.2.2.4 TIMEOUT_MIN="$T_MIN" \
+env WS="$ROOT" BIN="$BIN" RUN="$RUN" MPI_GEOM="$G_MPI" TIMEOUT_MIN="$T_MIN" \
   GRID_EXTRA_ARGS=--dslash-asm "${START_ENV[@]}" "${CASE_ENV[@]}" "${USER_ENV[@]}" \
   bash "$LAUNCH"
 rc=$?
