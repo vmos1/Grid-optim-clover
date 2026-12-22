@@ -37,6 +37,11 @@
 #                    on, its levels must fit the decomposition (checked below; with the default
 #                    blocks 16, 24 or 48 ranks, never 32 or 64: job 1364148)
 #   TIMEOUT_MIN      default 210
+#   DIAG_RAT_LO, DIAG_RAT_HI, DIAG_RAT_DEGREE  the strange approximation's interval and action
+#                    degree, defaults 7e-4, 32, 15
+#   RAT_DEGREE_MD    degree of the strange force's approximation, default 12. A chain made with
+#                    the earlier setting ([7e-4, 35], degree 20 for all) resumes with
+#                    DIAG_RAT_HI=35.0 DIAG_RAT_DEGREE=20 RAT_DEGREE_MD=20
 #   GRID_EXTRA_ARGS  appended verbatim to the Grid flags (e.g. --dslash-asm), recorded in GRID_FLAGS
 #   HASEN_GRID_*, GRID_MG_*  pass through (recorded in the ENV line), as on Perlmutter
 #   WS               workspace root (inputs/, runs/), default /lustre2/nplqcd/vayyar/grid_qcd:
@@ -110,6 +115,8 @@ SEED_REQ=${HMC_SEED_OFFSET:-}
 RESUME_FROM=${RESUME_FROM:-}
 G_MPI=${MPI_GEOM:-3.2.2.4}
 TIMEOUT_MIN=${TIMEOUT_MIN:-210}
+RAT_MD_REQ=${RAT_DEGREE_MD:-}        # read before section 3 clears it
+[ -z "$RAT_MD_REQ" ] || [[ "$RAT_MD_REQ" =~ ^[1-9][0-9]*$ ]] || die "RAT_DEGREE_MD must be a positive integer, got '$RAT_MD_REQ'"
 [[ "$G_NTRAJ" =~ ^[1-9][0-9]*$ ]] || die "N_TRAJ must be a positive integer, got '$G_NTRAJ'"
 [ -z "$SEED_REQ" ] || [[ "$SEED_REQ" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$SEED_REQ'"
 [[ "$G_MPI" =~ ^[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*\.[1-9][0-9]*$ ]] || die "MPI_GEOM must look like 3.2.2.4, got '$G_MPI'"
@@ -159,7 +166,11 @@ export CSW=1.20536588031793
 export MASS_LIGHT=-0.2416            # must equal HASEN_LADDER[0]
 export MASS_STRANGE=-0.2050
 export STOUT_RHO=0.125 STOUT_NSMEAR=1
-export RAT_LO=7e-4 RAT_HI=35.0 RAT_DEGREE=20
+# The ensemble's own strange rational approximation, as traj48_puregrid.sh: interval [7e-4, 32],
+# degree 15 for the action and the heatbath, degree 12 for the force. DIAG_RAT_*, RAT_DEGREE_MD:
+# header.
+export RAT_LO=${DIAG_RAT_LO:-7e-4} RAT_HI=${DIAG_RAT_HI:-32} RAT_DEGREE=${DIAG_RAT_DEGREE:-15}
+export RAT_DEGREE_MD=${RAT_MD_REQ:-12}
 export RAT_BOUNDS_CHECK_FREQ=10 RAT_BOUNDS_CHECK_TOL=1e-6 RAT_BOUNDS_CHECK_ABORT=1
 RAT_BC_TAG=$RAT_BOUNDS_CHECK_FREQ/$RAT_BOUNDS_CHECK_TOL/$RAT_BOUNDS_CHECK_ABORT
 grep -q -a -F RAT_BOUNDS_CHECK_FREQ "$BIN" || die "$BIN predates the strange bounds check"
@@ -242,7 +253,9 @@ done
 # The three later ones (traj48_puregrid.sh section 8, "further defaults"): ON when the binary has
 # the name and the caller did not set it. SHARE_OP_FIELDS and FUSED_OUTER change rounding only;
 # RELIABLE_CG agrees to solver tolerance. The Perlmutter reference ran with all three on.
-for v in HASEN_GRID_SHARE_OP_FIELDS HASEN_GRID_RELIABLE_CG HASEN_GRID_FUSED_OUTER; do
+# STRANGE_SINGLE_SHIFTS: the strange force's multishift with single-precision shift fields
+# (ConjugateGradientMultiShiftSingleShifts); agrees to solver tolerance.
+for v in HASEN_GRID_SHARE_OP_FIELDS HASEN_GRID_RELIABLE_CG HASEN_GRID_FUSED_OUTER HASEN_GRID_STRANGE_SINGLE_SHIFTS; do
   if [ -z "${!v:-}" ] && grep -q -a -F "$v" "$BIN"; then
     export "$v=1"
   fi
@@ -296,7 +309,11 @@ V=1
 for x in ${LATT//./ }; do V=$(( V * x )); done
 LAT_MIN=$(( V * 4 * 9 * 16 ))        # ILDG payload, IEEE64BIG
 RNG_MIN=$(( 104 * (V + 1) ))         # RNG_SITMO state + the serial RNG
-PHYS="$LATT:$HASEN_LADDER:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR:$RAT_LO/$RAT_HI/$RAT_DEGREE:$INTEGRATOR:$MDSTEPS:${GAUGE_INNER_MULT:-none}:$TRAJL:default/default/${HASEN_TAIL_LEVEL:-none}:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE$LEVEL_PHYS"
+# The force degree appears (RATMD) only when it differs from the action degree, so a chain made
+# with one degree for both keeps the fingerprint it was started with.
+RATMD_PHYS=
+[ "$RAT_DEGREE_MD" = "$RAT_DEGREE" ] || RATMD_PHYS=:RATMD=$RAT_DEGREE_MD
+PHYS="$LATT:$HASEN_LADDER:$MASS_LIGHT:$MASS_STRANGE:$CSW:$BETA:$U0:$STOUT_RHO/$STOUT_NSMEAR:$RAT_LO/$RAT_HI/$RAT_DEGREE:$INTEGRATOR:$MDSTEPS:${GAUGE_INNER_MULT:-none}:$TRAJL:default/default/${HASEN_TAIL_LEVEL:-none}:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE$RATMD_PHYS$LEVEL_PHYS"
 PREV= PREV_ENV= PREV_LAT= PREV_RNG= PREV_RNG_CSUM= PREV_PLAQ= RESUME_N=
 prev_field() { printf '%s\n' "$PREV_ENV" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
 if [ -z "$RESUME_FROM" ]; then
@@ -378,7 +395,7 @@ ENV_KV=(
   "LEVEL_LIGHT=${HASEN_LEVEL_LIGHT:-none}" "LEVEL_STRANGE=${HASEN_LEVEL_STRANGE:-none}" "LEVEL_TAIL=${HASEN_LEVEL_TAIL:-none}" "LEVEL_GAUGE=${HASEN_LEVEL_GAUGE:-none}" "LEVEL_MULT=$LEVEL_MULT_TAG"
   "TRAJL=$TRAJL" "MASS_LIGHT=$MASS_LIGHT" "MASS_STRANGE=$MASS_STRANGE" "CSW=$CSW" "BETA=$BETA" "U0=$U0"
   "STOUT_RHO=$STOUT_RHO" "STOUT_NSMEAR=$STOUT_NSMEAR" "RAT=$RAT_LO/$RAT_HI/$RAT_DEGREE"
-  "RAT_DEGREE_MD=$RAT_DEGREE" "TOL_STRANGE_MD=$TUNE_CG_TOL_STRANGE" "RAT_BOUNDS_CHECK=$RAT_BC_TAG"
+  "RAT_DEGREE_MD=$RAT_DEGREE_MD" "TOL_STRANGE_MD=$TUNE_CG_TOL_STRANGE" "RAT_BOUNDS_CHECK=$RAT_BC_TAG"
   "TOL_DRV=$TUNE_CG_TOL_DERIV" "TOL_ACT=$TUNE_CG_TOL_ACTION" "TOL_STRANGE=$TUNE_CG_TOL_STRANGE"
   "GRID_MG_RUNGS=${HASEN_GRID_MG_RUNGS:-none}" "GRID_MG_HEATBATH_RUNGS=${HASEN_GRID_MG_HEATBATH_RUNGS:-none}"
   "GRID_MIXED_CG_RUNGS=${HASEN_GRID_MIXED_CG_RUNGS:-none}" "GRID_MIXED_CG_HEATBATH_RUNGS=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build this repository's Grid and HMC driver for lq3 (EPYC 9355, Zen 5, AVX-512) into a release
 #   <WS>/installs/dev/fork-<sha8>_cpu/{bin/, PROVENANCE.txt}
-# where <sha8> is GRID_REF's commit (default 5cd611be, see GRID_REF below). The release name says
+# where <sha8> is GRID_REF's commit (default f44a76fb, see GRID_REF below). The release name says
 # which Grid and driver it holds, so the tree's Grid/, driver sources and configure.ac must
 # equal GRID_REF's; lq's own files (machines/lq.sh, production/hasen/lq/, workflow/) may differ.
 #
@@ -15,27 +15,25 @@
 # Where each action runs:
 #   info                                lq login node or lq3
 #   prepare                             lq login node (autotools; output is portable)
-#   configure, build, install, driver   inside the lq3 build job (build_fork_lq3_job.sh):
-#                                       the EL9 toolchain runs only on lq3
+#   configure, build, install, driver, tests   inside the lq3 build job
+#                                       (build_fork_lq3_job.sh): the EL9 toolchain runs only on lq3
 #
-# Env overrides: GRID_REF (5cd611be), JOBS (64), and the workflow/paths.sh variables.
+# Env overrides: GRID_REF (f44a76fb), JOBS (64), and the workflow/paths.sh variables.
 
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export REPO=${REPO:-$(cd "${HERE}/../../.." && pwd)}
-# The worktree lives at <WS>/builds/worktrees/fork-lq3, so paths.sh's default (REPO/..) is not
+# The worktree lives at <WS>/builds/worktrees/fork-lq3-v6, so paths.sh's default (REPO/..) is not
 # the workspace root; derive it from this file's known location instead.
 export WS=${WS:-/lustre2/nplqcd/vayyar/grid_qcd}
 export MACHINE_ENV=${MACHINE_ENV:-${REPO}/machines/lq.sh}
 export LQ_TARGET=cpu
 source "${REPO}/workflow/paths.sh"          # TREE (= REPO) and defaults
 
-# 5cd611be = v5.3-pure-hmc + the one-line CPU compile fix in MultiRHSBlockCGLinalg.h (BLAS
-# constants in the field's scalar type; same values on GPU; v5.3-pure-hmc alone does not compile
-# on CPU) + the mixed-CG fix in mixed_cg_rung_solver.h (SetGauge skips the fp32 import only if
-# the shared operator fields are current, so a trajectory after a rejected one does not abort).
-GRID_REF=${GRID_REF:-5cd611be}
+# f44a76fb = v6.0-pure-hmc + the CPU compile fix in MultiRHSBlockCGLinalg.h (BLAS constants in
+# the field's scalar type; same values on GPU; v6.0-pure-hmc alone does not compile on CPU).
+GRID_REF=${GRID_REF:-f44a76fb}
 GRID_SHA=$(git -C "${TREE}" rev-parse --short=8 "${GRID_REF}^{commit}")
 RELEASE=fork-${GRID_SHA}_cpu
 export BUILD=${WS}/builds/grid-${RELEASE}
@@ -150,6 +148,15 @@ driver() {
   prov "libGrid:    sha256=$(sha256sum "${BUILD_DIR}/Grid/libGrid.a" | cut -d' ' -f1)"
 }
 
+# The standalone helper tests (workflow/build_tests_fork.sh) into the release's bin/.
+tests() {
+  require_lq3
+  check_sources
+  TESTS=${TESTS:-"test_grid_mg_odd test_cmunu_stencil test_multishift_single_shifts"} \
+    bash "${REPO}/workflow/build_tests_fork.sh"
+  prov "tests:      $(now) on $(hostname), job ${SLURM_JOB_ID:-none}, workflow/build_tests_fork.sh"
+}
+
 case "${ACTION}" in
   info)      info ;;
   prepare)   prepare_lq3 ;;
@@ -157,5 +164,6 @@ case "${ACTION}" in
   build)     require_lq3; check_sources; bash "${GRID_FORK}" build ;;
   install)   require_lq3; bash "${GRID_FORK}" install ;;
   driver)    driver ;;
-  *) echo "usage: $0 {info|prepare|configure|build|install|driver}" >&2; exit 2 ;;
+  tests)     tests ;;
+  *) echo "usage: $0 {info|prepare|configure|build|install|driver|tests}" >&2; exit 2 ;;
 esac

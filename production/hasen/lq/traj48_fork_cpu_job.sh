@@ -41,9 +41,9 @@
 # TREE_DIR (default the lq3 worktree).
 set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
-TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3}
+TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v6}
 LAUNCH=$TREE_DIR/production/hasen/lq/traj48_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-5cd611be_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/dev/fork-f44a76fb_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 ROUTES=${ROUTES:-lq3}
 # NTRAJ (default 1), TMIN (launcher timeout in minutes, default 180; keep it under --time) and
@@ -60,6 +60,13 @@ NAME=${NAME:-lq3_gate48_fork${TAG}}
 # Other layouts: override on the sbatch line, e.g. 4 nodes as
 #   sbatch --nodes=4 --ntasks-per-node=12 --cpus-per-task=5 ...  (still --mpi 3.2.2.4, 48 ranks)
 SETUP=${SETUP:-baseline}
+# STRANGE: the strange quark's rational approximation and force solver.
+#   single (default)  the launcher's: [7e-4, 32], degree 15 for the action and the heatbath, 12
+#                     for the force, ConjugateGradientMultiShiftSingleShifts.
+#   deg20             the earlier setting: [7e-4, 35], degree 20 for all,
+#                     ConjugateGradientMultiShiftMixedPrec. Continues a chain started with it, and
+#                     compares two binaries at equal settings.
+STRANGE=${STRANGE:-single}
 # FROM: run dir of an earlier run of this file to continue from its last complete checkpoint
 # (the launcher's RESUME_FROM; same SETUP and the same 48 ranks; the seed is then ignored, both
 # RNGs come from the checkpoint). Default: a fresh start from cfg_2000.
@@ -82,7 +89,7 @@ lscpu | grep -E "^(Model name|Socket|Core|NUMA node)"
 # No route, speed-up or MG knob may leak from the submitting shell into the case.
 while read -r v; do
   unset "$v"
-done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|RESUME_FROM$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$)' || true)
+done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|RESUME_FROM$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$|RAT_DEGREE_MD$)' || true)
 
 case $ROUTES in
   lq3)        CASE_ENV=(GRID_EXTRA_ARGS=--dslash-asm HASEN_GRID_MG_RUNGS=0,1,2,3 HASEN_GRID_MIXED_CG_RUNGS=
@@ -100,6 +107,12 @@ case $SETUP in
                       CUSTOM_LEVEL_TAIL=1 CUSTOM_LEVEL_GAUGE=2
                       CUSTOM_LEVEL_MULT_1=1 CUSTOM_LEVEL_MULT_2=1) ;;
   *)        echo "unknown SETUP '$SETUP' (baseline w170l12)"; exit 2 ;;
+esac
+
+case $STRANGE in
+  single) ;;
+  deg20)  CASE_ENV+=(DIAG_RAT_HI=35.0 DIAG_RAT_DEGREE=20 RAT_DEGREE_MD=20 HASEN_GRID_STRANGE_SINGLE_SHIFTS=0) ;;
+  *)      echo "unknown STRANGE '$STRANGE' (single deg20)"; exit 2 ;;
 esac
 
 echo

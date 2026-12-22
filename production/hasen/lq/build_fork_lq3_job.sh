@@ -12,13 +12,13 @@
 # Configure, compile and install the fork's Grid and HMC driver for lq3 on an lq3 node: the
 # release installs/dev/fork-<sha8>_cpu (build_fork_lq3.sh). prepare runs first on the login
 # node, from the lq3 worktree:
-#   bash builds/worktrees/fork-lq3/production/hasen/lq/build_fork_lq3.sh prepare
+#   bash builds/worktrees/fork-lq3-v6/production/hasen/lq/build_fork_lq3.sh prepare
 # lq3 runs EL9 and its toolchain (spack gcc 15.3, Grid-CPU's OpenMPI 4.1.8) is EL9-only, so
 # configure runs here too, unlike the lq2 build. 64 cores, 1.5 TB: make -j64.
 # Optional: TREE_DIR (default the lq3 worktree).
 set -euo pipefail
 WS=/lustre2/nplqcd/vayyar/grid_qcd
-TREE_DIR=${TREE_DIR:-${WS}/builds/worktrees/fork-lq3}
+TREE_DIR=${TREE_DIR:-${WS}/builds/worktrees/fork-lq3-v6}
 SCRIPT=${TREE_DIR}/production/hasen/lq/build_fork_lq3.sh
 
 echo "=== job ${SLURM_JOB_ID} on $(hostname), $(date), tree ${TREE_DIR}"
@@ -34,4 +34,6 @@ bash "${SCRIPT}" configure
 bash "${SCRIPT}" build
 bash "${SCRIPT}" install
 bash "${SCRIPT}" driver
+# The driver is the release; a test that does not build is reported and does not undo it.
+bash "${SCRIPT}" tests || echo "WARNING: the standalone tests did not all build"
 echo "=== done $(date)"
