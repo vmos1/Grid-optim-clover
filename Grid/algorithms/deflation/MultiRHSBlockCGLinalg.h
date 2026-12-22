@@ -215,10 +215,10 @@ public:
     /////////////////////////////////////////
     BLAS.gemmBatched(GridBLAS_OP_C,GridBLAS_OP_N, 
     		     nrhs,nrhs,vw,
-		     ComplexD(1.0),
+		     scalar(1.0),
 		     Xd,
 		     Yd,
-		     ComplexD(0.0),  // wipe out C
+		     scalar(0.0),  // wipe out C
 		     Cd);
     BLAS.synchronise();
     RealD t4 = usecond();
@@ -329,10 +329,10 @@ public:
     /////////////////////////////////////////
     BLAS.gemmBatched(GridBLAS_OP_C,GridBLAS_OP_N, 
     		     nrhs,nrhs,words,
-		     ComplexD(1.0),
+		     scalar(1.0),
 		     Xdip,
 		     Ydip,
-		     ComplexD(0.0),  // wipe out C
+		     scalar(0.0),  // wipe out C
 		     Cdip);
     BLAS.synchronise();
     RealD t4 = usecond();

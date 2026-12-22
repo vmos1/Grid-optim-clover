@@ -34,8 +34,12 @@ LDFLAGS="$("$GRID_CONFIG" --ldflags) -L$BUILD/Grid"
 # includes) reach the dense coarsest level, which inverts its big leaves with cuSOLVER's blocked
 # LU (Grid/algorithms/blas/BatchedInverse.h, inverseLU). configure.ac puts -lcusolver in a CUDA
 # library's grid-config --libs; it is added here as well so that a library tree configured
-# without it links too (a repeated -l is harmless).
-LIBS="$("$GRID_CONFIG" --libs) -lcusolver"
+# without it links too (a repeated -l is harmless). A CPU library (no GRID_CUDA in its
+# Config.h, e.g. lq3) falls back to Eigen's LU and links without.
+LIBS="$("$GRID_CONFIG" --libs)"
+if grep -q '^#define GRID_CUDA 1' "$BUILD/Grid/Config.h"; then
+  LIBS="$LIBS -lcusolver"
+fi
 mkdir -p "$OUTDIR" "$INSTALL_BIN"
 
 src_of() {
