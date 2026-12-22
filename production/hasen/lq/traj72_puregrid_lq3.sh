@@ -46,6 +46,10 @@
 #   MPI_GEOM         default 3.2.2.4; the product must equal the job's ranks
 #   TIMEOUT_MIN      default 210; the trajectory in flight at the limit is lost
 #   GRID_EXTRA_ARGS  appended verbatim to the Grid flags (e.g. --dslash-asm)
+#   FORCES_ONLY      1 = the driver's force-evaluation mode at the start field instead of
+#                    trajectories (each level's heatbath and force, timed; no checkpoint), with
+#                    FORCES_SAMPLES and FORCES_SKIP_* passed through and recorded (FORCES= in the
+#                    ENV line). Unset or 0 = trajectories, and every FORCES_* variable is dropped
 #   HASEN_GRID_*, GRID_MG_*   routes, speed-ups and multigrid tunables, passed through and recorded.
 #                    The four rung routes (HASEN_GRID_MG_RUNGS, HASEN_GRID_MG_HEATBATH_RUNGS,
 #                    HASEN_GRID_MIXED_CG_RUNGS, HASEN_GRID_MIXED_CG_HEATBATH_RUNGS) default to none,
@@ -133,6 +137,12 @@ G_RBC_FREQ=${RAT_BOUNDS_CHECK_FREQ:-10}
 G_RBC_ABORT=${RAT_BOUNDS_CHECK_ABORT:-1}
 G_MPI=${MPI_GEOM:-3.2.2.4}
 TIMEOUT_MIN=${TIMEOUT_MIN:-210}
+FO_ENV=()
+case ${FORCES_ONLY:-0} in
+  0) ;;
+  1) while read -r v; do FO_ENV+=("$v=${!v}"); done < <(compgen -e | grep '^FORCES_') ;;
+  *) die "FORCES_ONLY must be 0 or 1, got '$FORCES_ONLY'" ;;
+esac
 [[ "$G_NTRAJ" =~ ^([1-9][0-9]*|auto)$ ]] || die "N_TRAJ must be a positive integer or auto, got '$G_NTRAJ'"
 [[ "$G_NOMET" =~ ^[0-9]+$ ]] || die "NO_METROP must be a non-negative integer, got '$G_NOMET'"
 [ -z "$SEED_REQ" ] || [[ "$SEED_REQ" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$SEED_REQ'"
@@ -190,6 +200,10 @@ command -v numactl >/dev/null 2>&1 || die "numactl not found on $(hostname)"
 while read -r v; do
   unset "$v"
 done < <(compgen -e | grep -E '^(HASEN_|FORCES_|CKPT_|WCF_|INTEGRATOR_VERBOSE_MEM$|STRANGE_EVEN$|NO_METROP$|IMPORT_CFG$|N_TRAJ$|HMC_SEED_OFFSET$|GAUGE_START$|RAT_DEGREE_MD$|TUNE_CG_TOL_STRANGE_MD$|RAT_BOUNDS_CHECK_)' | grep -v -E '^(HASEN_GRID_|GRID_MG_)')
+# FORCES_ONLY=1 (section 1) puts its FORCES_* variables back.
+[ ${#FO_ENV[@]} -eq 0 ] || export "${FO_ENV[@]}"
+FO_TAG=none
+[ ${#FO_ENV[@]} -eq 0 ] || FO_TAG=$(IFS=';'; printf '%s' "${FO_ENV[*]}")
 
 # ---- 4. The action (fixed; a resume must match it) ------------------------------------------------
 export LATT=72.72.72.144
@@ -459,7 +473,7 @@ ENV_KV=(
   "GRID_MG_RUNGS=${HASEN_GRID_MG_RUNGS:-none}" "GRID_MG_HEATBATH_RUNGS=${HASEN_GRID_MG_HEATBATH_RUNGS:-none}"
   "GRID_MIXED_CG_RUNGS=${HASEN_GRID_MIXED_CG_RUNGS:-none}" "GRID_MIXED_CG_HEATBATH_RUNGS=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"
   "STRANGE_MD_DOUBLE=${HASEN_GRID_STRANGE_MD_DOUBLE:-0}"
-  "OMP=$OMP_NUM_THREADS" "TIMEOUT_MIN=$TIMEOUT_MIN"
+  "OMP=$OMP_NUM_THREADS" "TIMEOUT_MIN=$TIMEOUT_MIN" "FORCES=$FO_TAG"
   "PHYS=$PHYS" "ALGO=$ALGO" "ALGO_PREV=${ALGO_PREV:-none}"
   "HASEN_GRID_EXTRA=\"$HASEN_GRID_EXTRA\"" "GRID_MG_ENV=\"$GRID_MG_ENV\"" "GRID_FLAGS=\"${GRID_ARGS[*]}\""
 )
@@ -498,6 +512,10 @@ echo "---- per trajectory (wall = MD only, PRIMARY; cycle = Grid Total time) ---
 traj_table "$LOG" 0 999999999
 echo "---- FORCES traj= (per-monomial force averages over each trajectory) ----"
 grep -a -E 'FORCES traj=' "$LOG"
+if [ "$FO_TAG" != none ]; then
+  echo "---- FORCES_ONLY (per level: force norms, heatbath and force times in s) ----"
+  grep -a -E 'FORCES_ONLY (level|samples=)' "$LOG"
+fi
 echo "---- strange bounds checks, unconverged multishifts, nan or inf ----"
 printf 'bounds checks: %s, failed: %s; unconverged multishift solves: %s; lines with nan or inf: %s\n' \
   "$(grep -a -c -F '[RationalBoundsCheck] action=' "$LOG" || true)" "$(grep -a -c -F 'status=FAIL' "$LOG" || true)" \
