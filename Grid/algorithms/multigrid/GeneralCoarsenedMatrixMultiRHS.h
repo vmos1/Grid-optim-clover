@@ -249,11 +249,155 @@ public:
       KFold = 0;
     }
     LegGroup = AutoLegGroup();
+    if ( HalfLinks ) return;   // no fp32 matrix to point at
     if ( KFold ) {
       PackFoldedMatrix();
     } else {
       BuildGroupedA();
     }
+  }
+
+  ///////////////////////////////////////////////////////////////////////////
+  // 16-bit storage of the matrix (SetHalfLinks).
+  //
+  // Each nbasis x nbasis block (one site, one stencil point) is kept as
+  // 16-bit fixed point, real and imaginary parts, with one float scale per
+  // block: element = q * scale, |q| <= 32767, scale = largest |re| or |im|
+  // of the block / 32767.  The apply is one kernel: it gathers the
+  // neighbours from the padded input, converts the block to float,
+  // accumulates in float and writes the output.  At few right-hand sides the
+  // matrix is most of an apply's memory traffic, and this halves it.  The
+  // fp32 matrix is not kept, so the operator holds half the memory.
+  //
+  // The elements are rounded to 1/65534 of their block's largest one.  In a
+  // preconditioner that changes the iterates, not what the outer solver
+  // converges to.  Unvectorised single precision coarse spaces only.  A
+  // coarsening (CoarsenOperator) brings back the fp32 matrix and turns the
+  // 16-bit storage off: call SetHalfLinks(true) again after it.
+  ///////////////////////////////////////////////////////////////////////////
+  struct alignas(4) HalfComplex { int16_t re, im; };
+  bool HalfLinks = false;
+  deviceVector<HalfComplex> HalfMat;    // [site][point], each block as the GEMM reads it
+  deviceVector<float>       HalfScale;  // [site][point]
+  deviceVector<int32_t>     HalfNbr;    // [point][site]: the padded site it reads
+
+  typedef std::vector<CoarseBLASScalar *> HostPointerTable;
+  static void UploadPointers(const HostPointerTable &host,deviceVector<CoarseBLASScalar *> &dev)
+  {
+    dev.resize(host.size());
+    if ( host.size() ) {
+      acceleratorCopyToDevice((void *)&host[0],(void *)&dev[0],host.size()*sizeof(CoarseBLASScalar *));
+    }
+  }
+  template<class T> static void FreeDevice(deviceVector<T> &v) { deviceVector<T>().swap(v); }
+
+  void SetHalfLinks(bool on)
+  {
+    if ( on == HalfLinks ) return;
+    if ( on ) CompressMatrix();
+    else      RestoreMatrix(true);
+  }
+
+  void CompressMatrix(void)
+  {
+    GRID_ASSERT(CComplex::Nsimd()==1);
+    GRID_ASSERT(sizeof(CoarseBLASScalar)==2*sizeof(float));
+    const int32_t  sites = _CoarseGrid->lSites();
+    const int      np    = geom.npoint;
+    const uint64_t nblk  = (uint64_t)sites*np;
+    const uint64_t nel   = (uint64_t)nbasis*nbasis;
+    GRID_ASSERT(BLAS_Amat.size()==nblk);
+
+    HalfMat.resize(nblk*nel);
+    HalfScale.resize(nblk);
+    {
+      const CoarseBLASScalar *A = (const CoarseBLASScalar *)&BLAS_Amat[0];
+      HalfComplex *H = &HalfMat[0];
+      float       *S = &HalfScale[0];
+      accelerator_for(b, nblk, 1, {
+	  const CoarseBLASScalar *a = A + b*nel;
+	  float m = 0.0f;
+	  for(uint64_t e=0;e<nel;e++){
+	    float x = fabsf(a[e].real());
+	    float y = fabsf(a[e].imag());
+	    m = (x > m) ? x : m;
+	    m = (y > m) ? y : m;
+	  }
+	  float s   = (m > 0.0f) ? m/32767.0f : 1.0f;
+	  float inv = 1.0f/s;
+	  S[b] = s;
+	  for(uint64_t e=0;e<nel;e++){
+	    float x = rintf(a[e].real()*inv);
+	    float y = rintf(a[e].imag()*inv);
+	    x = (x > 32767.0f) ? 32767.0f : ((x < -32767.0f) ? -32767.0f : x);
+	    y = (y > 32767.0f) ? 32767.0f : ((y < -32767.0f) ? -32767.0f : y);
+	    H[b*nel+e].re = (int16_t)x;
+	    H[b*nel+e].im = (int16_t)y;
+	  }
+	});
+    }
+
+    // Neighbour table, walking the padded volume as SetGrid's does.
+    std::vector<GeneralStencilEntry> entries(Stencil._entries.size());
+    acceleratorCopyFromDevice(&Stencil._entries[0],&entries[0],
+			      entries.size()*sizeof(GeneralStencilEntry));
+    const int32_t padded_sites = CellD.grids.back()->lSites();
+    std::vector<int32_t> nbr(nblk);
+    int32_t j=0;
+    for(int32_t s=0;s<padded_sites;s++){
+      int ghost_zone=0;
+      for(int point=0;point<np;point++){
+	if ( entries[s*np+point]._wrap ) ghost_zone=1;
+      }
+      if ( ghost_zone ) continue;
+      for(int point=0;point<np;point++){
+	nbr[(uint64_t)point*sites+j] = entries[s*np+point]._offset*CComplex::Nsimd();
+      }
+      j++;
+    }
+    GRID_ASSERT(j==sites);
+    HalfNbr.resize(nblk);
+    acceleratorCopyToDevice((void *)&nbr[0],(void *)&HalfNbr[0],nblk*sizeof(int32_t));
+
+    FreeDevice(BLAS_Amat);
+    FreeDevice(BLAS_Ascr);
+    HalfLinks = true;
+    std::cout << GridLogMessage << "MultiGeneralCoarsenedOperator: matrix in 16-bit storage, "
+	      << nblk*nel*sizeof(HalfComplex)/1.0e6 << " MB per rank (fp32 freed)" << std::endl;
+  }
+
+  // Back to the fp32 matrix: its storage and the pointer tables that address
+  // it.  With decode the 16-bit matrix is expanded into it; without, the
+  // caller overwrites it (a coarsening).
+  void RestoreMatrix(bool decode)
+  {
+    if ( !HalfLinks ) return;
+    const int32_t  sites = _CoarseGrid->lSites();
+    const int      np    = geom.npoint;
+    const uint64_t nblk  = (uint64_t)sites*np;
+    const uint64_t nel   = (uint64_t)nbasis*nbasis;
+    BLAS_Amat.resize(nblk);
+    BLAS_Ascr.resize(sites);
+    if ( decode ) {
+      CoarseBLASScalar  *A = (CoarseBLASScalar *)&BLAS_Amat[0];
+      const HalfComplex *H = &HalfMat[0];
+      const float       *S = &HalfScale[0];
+      accelerator_for(i, nblk*nel, 1, {
+	  float s = S[i/nel];
+	  A[i] = CoarseBLASScalar(s*(float)H[i].re,s*(float)H[i].im);
+	});
+    }
+    for(int p=0;p<np;p++){
+      HostPointerTable t(sites);
+      for(int32_t ss=0;ss<sites;ss++) t[ss] = (CoarseBLASScalar *)&BLAS_Amat[(uint64_t)ss*np+p];
+      UploadPointers(t,BLAS_AP[p]);
+    }
+    HalfLinks = false;
+    if ( KFold ) PackFoldedMatrix();
+    else         BuildGroupedA();
+    FreeDevice(HalfMat);
+    FreeDevice(HalfScale);
+    FreeDevice(HalfNbr);
   }
 
   ///////////////////////
@@ -291,6 +435,8 @@ public:
     uint64_t b = (uint64_t)(BLAS_B.capacity()+BLAS_C.capacity()+BLAS_Cg.capacity())*sizeof(calcVector)
                + (uint64_t)BLAS_BK.capacity()*sizeof(CoarseBLASScalar);
     b += (uint64_t)(BLAS_Amat.capacity()+BLAS_Ascr.capacity())*sizeof(calcMatrix);
+    b += (uint64_t)HalfMat.capacity()*sizeof(HalfComplex)
+       + (uint64_t)HalfScale.capacity()*sizeof(float) + (uint64_t)HalfNbr.capacity()*sizeof(int32_t);
     return b;
   }
 
@@ -299,6 +445,7 @@ public:
   // One stencil point in or out of the site-major buffer.
   void MatrixPointIn(int p,const deviceVector<calcMatrix> &src)
   {
+    GRID_ASSERT(!HalfLinks);   // the fp32 matrix is not kept: SetHalfLinks(false) first
     int32_t sites = _CoarseGrid->lSites();
     const int np = geom.npoint;
     calcMatrix       *dst = &BLAS_Amat[0];
@@ -307,6 +454,7 @@ public:
   }
   void MatrixPointOut(int p,deviceVector<calcMatrix> &dst)
   {
+    GRID_ASSERT(!HalfLinks);   // the fp32 matrix is not kept: SetHalfLinks(false) first
     int32_t sites = _CoarseGrid->lSites();
     const int np = geom.npoint;
     const calcMatrix *sp = &BLAS_Amat[0];
@@ -940,6 +1088,7 @@ public:
   {
     RealD tproj=0.0, tmat=0.0, tphase=0.0, tphaseBZ=0.0, tslice=0.0, tinv=0.0;
 
+    RestoreMatrix(false);   // the coarsening writes the fp32 matrix
     std::cout << GridLogMessage<< "GeneralCoarsenMatrixMrhs (multiRHS fine operator)"<< std::endl;
 
     GRID_ASSERT(Subspace.size()==nbasis);
@@ -1063,6 +1212,7 @@ public:
   {
     RealD tproj=0.0, tmat=0.0, tphase=0.0, tphaseBZ=0.0, tslice=0.0, tinv=0.0;
 
+    RestoreMatrix(false);   // the coarsening writes the fp32 matrix
     std::cout << GridLogMessage<< "GeneralCoarsenMatrixMrhs (single RHS fine operator)"<< std::endl;
 
     GRID_ASSERT(Subspace.size()==nbasis);
@@ -1175,6 +1325,11 @@ public:
 		<< "  grids of identical shape do not conform; share one object."
 		<< std::endl;
       GRID_ASSERT(in.Grid() == _CoarseGridMulti);
+    }
+
+    if ( HalfLinks ) {
+      MHalf(in,out);
+      return;
     }
 
     GRID_TRACE("CoarseMult");
@@ -1347,6 +1502,73 @@ public:
     //    std::cout << GridLogMessage<<"Coarse overall flops/s "<< flops/t_tot<<" mflop/s"<<std::endl;
     //    std::cout << GridLogMessage<<"Coarse total bytes   "<< bytes/1e6<<" MB"<<std::endl;
   };
+  // M on the 16-bit matrix (SetHalfLinks): the halo exchange, then one kernel.
+  // Thread (site and right-hand side, row): the threads of a site read one
+  // column of a block together, so the matrix reads coalesce, and share the
+  // neighbour's element, which is broadcast.
+  void MHalf(const CoarseVector &in, CoarseVector &out)
+  {
+    if constexpr ( CComplex::Nsimd() != 1 ) {
+      GRID_ASSERT(0);   // CompressMatrix refuses a vectorised coarse space
+    } else {
+    static_assert(sizeof(Cvec)==nbasis*sizeof(CoarseBLASScalar),
+		  "an unvectorised coarse vector is nbasis scalars");
+    GRID_TRACE("CoarseMult");
+    const CoarseVector &pin = [&]() -> const CoarseVector & { GRID_TRACE("CoarseExchange");
+                              if ( geom.Hops() == 1 ) return CellMulti->ExchangePeriodicFaces(in,PadStage);
+                              return CellMulti->ExchangePeriodic(in,PadStage); }(); //padded input
+    { GRID_TRACE("CoarseHalfApply");
+    const int      np   = geom.npoint;
+    const int64_t  ns   = (int64_t)_CoarseGrid->lSites();
+    const int64_t  nrhs = _Nrhs;
+    const HalfComplex *H   = &HalfMat[0];
+    const float       *S   = &HalfScale[0];
+    const int32_t     *nbr = &HalfNbr[0];
+    autoView(pin_v,pin,AcceleratorRead);
+    autoView(out_v,out,AcceleratorWriteDiscard);
+    const CoarseBLASScalar *x = (const CoarseBLASScalar *)&pin_v[0];
+    CoarseBLASScalar       *y = (CoarseBLASScalar *)&out_v[0];
+    accelerator_for(sj, ns*nrhs, nbasis, {
+	const int64_t ss = sj / nrhs;
+	const int64_t j  = sj % nrhs;
+	int r0, r1;
+	HalfRows(r0,r1);
+	for(int r=r0;r<r1;r++){
+	  float ar = 0.0f, ai = 0.0f;
+	  for(int p=0;p<np;p++){
+	    const int64_t blk = ss*np + p;
+	    const HalfComplex      *h  = H + blk*nbasis*nbasis + r;   // row r of column c at h[c*nbasis]
+	    const CoarseBLASScalar *xv = x + ((int64_t)nbr[p*ns+ss]*nrhs + j)*nbasis;
+	    float br = 0.0f, bi = 0.0f;
+	    for(int c=0;c<nbasis;c++){
+	      const HalfComplex q = h[c*nbasis];
+	      const CoarseBLASScalar xc = xv[c];
+	      const float qr = q.re, qi = q.im;
+	      const float xr = xc.real(), xi = xc.imag();
+	      br += qr*xr - qi*xi;
+	      bi += qr*xi + qi*xr;
+	    }
+	    const float s = S[blk];
+	    ar += s*br;
+	    ai += s*bi;
+	  }
+	  y[(ss*nrhs + j)*nbasis + r] = CoarseBLASScalar(ar,ai);
+	}
+      });
+    }
+    }
+  }
+  // Rows one thread of MHalf computes: its lane on a GPU, all on a CPU.
+  static accelerator_inline void HalfRows(int &r0,int &r1)
+  {
+#ifdef GRID_SIMT
+    r0 = acceleratorSIMTlane(nbasis);
+    r1 = r0+1;
+#else
+    r0 = 0;
+    r1 = nbasis;
+#endif
+  }
   virtual  void Mdiag    (const Field &in, Field &out){ GRID_ASSERT(0);};
   virtual  void Mdir     (const Field &in, Field &out,int dir, int disp){assert(0);};
   virtual  void MdirAll  (const Field &in, std::vector<Field> &out){assert(0);};

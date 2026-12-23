@@ -672,6 +672,8 @@ class GridMGLevels {
     psi.clear();
     L1_->SetGrid(C1One_.get());
     L2_->SetGrid(C2One_.get());
+    // Level 1 in 16-bit storage once nothing coarsens with it any more (GRID_MG_COARSE_HALF).
+    if (params_.coarse_half) L1_->SetHalfLinks(true);
   }
 
   // One full solve chain on a given coarsest-level solve; every setting is GridMGParams'.
