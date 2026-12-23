@@ -254,6 +254,7 @@ class GridMGLevels {
       gcrBottom_->Level(5);
       gcrBottom_->Name("Cbottom");
       gcrBottom_->SetZeroGuess(1);
+      gcrBottom_->SetReductionMode(p.gcr_reduce);
     }
 
     // ---- the solve chains, one per coarsest level ---------------------------------------
@@ -353,6 +354,19 @@ class GridMGLevels {
     return *c.seam;
   }
   bool Has(Bottom b) const { return b == Bottom::Dense ? with_dense_ : with_gcr_; }
+
+  // GCR steps of the chains (GRID_MG_GCR_REDUCE=fused) whose |q|^2 had to be re-measured,
+  // since the last Build (which makes the solvers anew).
+  uint64_t ReductionFallbacks() const
+  {
+    uint64_t n = gcrBottom_ ? gcrBottom_->ReductionFallbacks() : 0;
+    for (const Chain &c : chains_) {
+      if (c.smootherF) n += c.smootherF->ReductionFallbacks();
+      if (c.coarse1Solver) n += c.coarse1Solver->ReductionFallbacks();
+      if (c.l1Smoother) n += c.l1Smoother->ReductionFallbacks();
+    }
+    return n;
+  }
 
   // One fp64 Mpc solve of linop x = b from a zero guess at tolerance tol: Grid's outer Krylov
   // (MrhsPGCRNonHermitian, Nrhs 1, GridMGParams' outer restart length) preconditioned by the
@@ -671,6 +685,7 @@ class GridMGLevels {
     c.l1Smoother->Level(4);
     c.l1Smoother->Name("Csmoother");
     c.l1Smoother->SetZeroGuess(1);
+    c.l1Smoother->SetReductionMode(p.gcr_reduce);
     // Level-2 cycle preconditioning the level-1 solve. Residuals on A1 + coarse_shift.
     c.vcycle1.reset(new VCycle1(*counted1_, *c.l1Smoother, *P2_, bottom, Coarse1_.get(),
                                 Coarse2_.get(), C2One_.get(), 1));
@@ -680,12 +695,14 @@ class GridMGLevels {
     c.coarse1Solver->Level(3);
     c.coarse1Solver->Name("Couter");
     c.coarse1Solver->SetZeroGuess(1);
+    c.coarse1Solver->SetReductionMode(p.gcr_reduce);
     // Fine post-smoother on Mpc + smoother_shift.
     c.smootherF.reset(new PGCRF(p.smoother_tol, p.smoother_maxiter, *shiftedSchurF_, trivialF_,
                                 p.smoother_mmax, p.smoother_nstep));
     c.smootherF->Level(2);
     c.smootherF->Name("Fsmoother");
     c.smootherF->SetZeroGuess(1);
+    c.smootherF->SetReductionMode(p.gcr_reduce);
     // Fine V-cycle: residuals on the unshifted Mpc (tallied).
     c.vcycleF.reset(new VCycleF(countedSchurF_, *c.smootherF, *P1_, *c.coarse1Solver,
                                 Coarse1_.get(), C1One_.get()));

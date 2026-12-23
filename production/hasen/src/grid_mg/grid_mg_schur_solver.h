@@ -260,12 +260,16 @@ class GridMGSchurSolver : public RungSolverBase {
            const char *suffix) const
   {
     if (H_.Params().verbose < 1) return;
+    // Fused-reduction GCR only (so a default line is unchanged): re-measured steps since build.
+    std::string fb;
+    if (H_.Params().gcr_reduce == 2)
+      fb = " gcr_fallbacks " + std::to_string(H_.ReductionFallbacks());
     std::cout << GridLogMessage << Tag() << "solve " << which << "/2 iters " << st.iterations
               << " true_rel_residual " << st.true_residual << " tol " << tol_ << " seconds "
               << st.seconds << " gen " << H_.Generation() << " build " << H_.Builds()
               << " op_applies fine " << (H_.Counts().fine - fine0) << " coarse "
               << (H_.Counts().coarse - coarse0) << suffix
-              << (dense_ ? " bottom dense" : " bottom gcr") << std::endl;
+              << (dense_ ? " bottom dense" : " bottom gcr") << fb << std::endl;
   }
 
   GridMGHierarchy &H_;

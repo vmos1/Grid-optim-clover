@@ -55,6 +55,17 @@ struct GridMGParams {
   int stencil1_hops = 1;
   int stencil2_hops = 1;
 
+  // ---- global reductions per step of the chain's GCR solvers (fine smoother, level-1
+  //      smoother and solve, GCR bottom): GRID_MG_GCR_REDUCE = standard (four), recurrence
+  //      (three; the iterates are standard's) or fused (one; rounding differs). The values are
+  //      PrecGeneralisedConjugateResidualNonHermitian's ReductionMode. The null-vector
+  //      generators and the fp64 outer solve are not affected.
+  int gcr_reduce = 0;
+  static const char *ReduceName(int m)
+  {
+    return m == 0 ? "standard" : m == 1 ? "recurrence" : "fused";
+  }
+
   // ---- aggregation blocks (physical sites; block[0] must be even on the red-black grid) ----
   Coordinate block;   // GRID_MG_BLOCK   default 4.4.4.4
   Coordinate block2;  // GRID_MG_BLOCK2  default 2.3.3.3, in level-1 sites
@@ -220,6 +231,7 @@ struct GridMGParams {
     // Printed only when not the default, so a default run's banner is unchanged.
     if (stencil1_hops != 1 || stencil2_hops != 1)
       os << " | stencil L1 " << StencilName(stencil1_hops) << " L2 " << StencilName(stencil2_hops);
+    if (gcr_reduce != 0) os << " | gcr_reduce " << ReduceName(gcr_reduce);
     return os.str();
   }
 
@@ -317,8 +329,9 @@ struct GridMGParams {
         "GRID_MG_OUTER_MAXITER", "GRID_MG_OUTER_MMAX", "GRID_MG_OUTER_NSTEP",
         "GRID_MG_THRESHOLD_COUNT", "GRID_MG_RSD_TOL_FACTOR", "GRID_MG_SEED", "GRID_MG_VERBOSE",
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
-        "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN", "GRID_MG_REFRESH_ROUNDS",
-        "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2", "GRID_MG_TRAJ_RESET"};
+        "GRID_MG_GCR_REDUCE", "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN",
+        "GRID_MG_REFRESH_ROUNDS", "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2",
+        "GRID_MG_TRAJ_RESET"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -378,6 +391,13 @@ struct GridMGParams {
     };
     get_stencil("GRID_MG_STENCIL", p.stencil1_hops);
     get_stencil("GRID_MG_STENCIL2", p.stencil2_hops);
+    if (const char *v = std::getenv("GRID_MG_GCR_REDUCE"); v && *v) {
+      const std::string s(v);
+      if (s == "standard") p.gcr_reduce = 0;
+      else if (s == "recurrence") p.gcr_reduce = 1;
+      else if (s == "fused") p.gcr_reduce = 2;
+      else fail("GRID_MG_GCR_REDUCE", v, "must be standard, recurrence or fused");
+    }
     if (const char *v = std::getenv("GRID_MG_SOFT_ACTION"); v && *v) {
       const std::string s(v);
       if (s == "rebuild") p.soft_action = kRebuild;

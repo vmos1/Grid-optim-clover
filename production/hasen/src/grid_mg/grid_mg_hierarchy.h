@@ -428,6 +428,7 @@ class GridMGHierarchy {
   }
   // Which coarsest levels the solve chains carry.
   bool HasBottom(Bottom b) const { return levels_->Has(b); }
+  uint64_t ReductionFallbacks() const { return levels_ ? levels_->ReductionFallbacks() : 0; }
   // The built coarse levels and solve chains (OuterSolve; the Galerkin checks of the test).
   GridMGLevels &Levels()
   {
