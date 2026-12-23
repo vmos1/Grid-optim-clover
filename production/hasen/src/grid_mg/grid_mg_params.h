@@ -141,6 +141,9 @@ struct GridMGParams {
   // end of a trajectory (GridMGHierarchy::NoteTrajectoryEnd: the HMC driver's observer and its
   // reversibility turning point); elsewhere (test_grid_mg_odd, FORCES_ONLY) it does nothing.
   bool traj_reset = true;      // GRID_MG_TRAJ_RESET  1 (default) | 0
+  // Coarse operators overlap their halo exchange with the sites that do not read the halo
+  // (MultiGeneralCoarsenedOperator::SetCommsOverlap); same result.
+  bool coarse_overlap = false; // GRID_MG_COARSE_OVERLAP  0 (default) | 1
 
   // ---- setup RNG and logging ----
   int seed = 4711;  // GRID_MG_SEED  the setup RNGs are reseeded from it at EVERY build
@@ -220,6 +223,7 @@ struct GridMGParams {
     // Printed only when not the default, so a default run's banner is unchanged.
     if (stencil1_hops != 1 || stencil2_hops != 1)
       os << " | stencil L1 " << StencilName(stencil1_hops) << " L2 " << StencilName(stencil2_hops);
+    if (coarse_overlap) os << " | coarse_overlap 1";
     return os.str();
   }
 
@@ -318,7 +322,8 @@ struct GridMGParams {
         "GRID_MG_THRESHOLD_COUNT", "GRID_MG_RSD_TOL_FACTOR", "GRID_MG_SEED", "GRID_MG_VERBOSE",
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
         "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN", "GRID_MG_REFRESH_ROUNDS",
-        "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2", "GRID_MG_TRAJ_RESET"};
+        "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2", "GRID_MG_TRAJ_RESET",
+        "GRID_MG_COARSE_OVERLAP"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -390,6 +395,7 @@ struct GridMGParams {
     get_int("GRID_MG_RECOARSEN_EVERY", p.recoarsen_every);
     get_bool("GRID_MG_KEEP_LEVEL2", p.keep_level2);
     get_bool("GRID_MG_TRAJ_RESET", p.traj_reset);
+    get_bool("GRID_MG_COARSE_OVERLAP", p.coarse_overlap);
 
     // Sanity: values that would hang or silently misbehave.
     auto positive = [&](const char *name, long x) {

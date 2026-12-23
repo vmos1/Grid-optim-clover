@@ -246,6 +246,20 @@ struct PaddedCellFaceTable {
   int ostr[GRID_MAX_LATTICE_DIMENSION];  // oSite strides, padded
 };
 
+// State of a split ExchangePeriodicFaces: what ExchangePeriodicFacesComplete
+// needs from ExchangePeriodicFacesBegin.
+template<class vobj>
+struct PaddedCellFacesExchange {
+  std::vector<MpiCommsRequest_t> reqs;
+  PaddedCellFaceTable F;
+  Lattice<vobj> *out  = nullptr;  // the padded field
+  vobj *recv          = nullptr;  // device receive buffer
+  vobj *hrecv         = nullptr;  // host receive buffer (no device-aware MPI)
+  uint64_t nface_sites = 0;
+  RealD t_tot = 0;
+  bool pending = false;           // Complete still has work to do
+};
+
 class PaddedCell {
 public:
   GridCartesian * unpadded_grid;
@@ -422,11 +436,30 @@ public:
   // stream's order but the host has not waited for it: device work that
   // follows on that stream may read it; the host must accelerator_barrier()
   // first.
+  //
+  // The exchange can also be split: ExchangePeriodicFacesBegin returns once
+  // the messages are posted and the interior copy is queued, and
+  // ExchangePeriodicFacesComplete waits for the messages and fills the halo.
+  // Device work queued on the compute stream in between may read the
+  // interior of the padded field (every site at least depth from a
+  // decomposed face), and runs while the messages are in flight.
   //////////////////////////////////////////////////////////////////////////
   template<class vobj>
   inline const Lattice<vobj> &ExchangePeriodicFaces(const Lattice<vobj> &in,
 						    std::vector<Lattice<vobj> > &stage) const
   {
+    PaddedCellFacesExchange<vobj> x;
+    const Lattice<vobj> &out = ExchangePeriodicFacesBegin(in,stage,x);
+    ExchangePeriodicFacesComplete(x);
+    return out;
+  }
+  template<class vobj>
+  inline const Lattice<vobj> &ExchangePeriodicFacesBegin(const Lattice<vobj> &in,
+							 std::vector<Lattice<vobj> > &stage,
+							 PaddedCellFacesExchange<vobj> &x) const
+  {
+    x.pending = false;
+    x.reqs.clear();
     if constexpr ( vobj::Nsimd() != 1 ) {
       return ExchangePeriodic(in,stage);
     } else {
@@ -506,7 +539,7 @@ public:
       hsend_buf.resize(nface_sites);
       hrecv_buf.resize(nface_sites);
 #endif
-      RealD t_tot = -usecond();
+      x.t_tot = -usecond();
 
       // (i) every face of every dimension, one kernel; thread = (site,word),
       // word fastest, so neighbouring threads touch neighbouring words.
@@ -533,7 +566,7 @@ public:
       accelerator_barrier();  // the sends read the faces
 
       // (ii) all messages at once
-      std::vector<MpiCommsRequest_t> reqs;
+      std::vector<MpiCommsRequest_t> &reqs = x.reqs;
       {
 	int f = 0;
 	for(int d=0;d<nd;d++){
@@ -576,17 +609,42 @@ public:
 	  });
       }
 
-      RealD t_comms = -usecond();
-      grid->CommsComplete(reqs);
+      x.F           = F;
+      x.out         = &out;
+      x.recv        = &recv_buf[0];
 #ifndef ACCELERATOR_AWARE_MPI
-      acceleratorCopyToDevice(&hrecv_buf[0],&recv_buf[0],nface_sites*sizeof(vobj));
+      x.hrecv       = &hrecv_buf[0];
+#endif
+      x.nface_sites = nface_sites;
+      x.pending     = true;
+      return out;
+    }
+  }
+  template<class vobj>
+  inline void ExchangePeriodicFacesComplete(PaddedCellFacesExchange<vobj> &x) const
+  {
+    if ( !x.pending ) return;
+    x.pending = false;
+    if constexpr ( vobj::Nsimd() == 1 ) {
+      typedef typename vobj::scalar_type scalar_type;
+      const int words = sizeof(vobj)/sizeof(scalar_type);
+      GridBase *grid = unpadded_grid;
+      const PaddedCellFaceTable F = x.F;
+      const uint64_t nface_sites = x.nface_sites;
+      const int nf = F.nfaces;
+      Lattice<vobj> &out = *x.out;
+
+      RealD t_comms = -usecond();
+      grid->CommsComplete(x.reqs);
+#ifndef ACCELERATOR_AWARE_MPI
+      acceleratorCopyToDevice(x.hrecv,x.recv,nface_sites*sizeof(vobj));
 #endif
       t_comms += usecond();
 
       // (iv) every received face into the halo, one kernel
       {
 	autoView(out_v, out, AcceleratorWrite);
-	const scalar_type *rb = (const scalar_type *)&recv_buf[0];
+	const scalar_type *rb = (const scalar_type *)x.recv;
 	accelerator_forNB(idx, nface_sites*words, 1, {
 	    uint64_t w = idx % words;
 	    uint64_t e = idx / words;
@@ -608,13 +666,12 @@ public:
 #ifdef GRID_UVM
       accelerator_barrier();  // the host may touch a unified-memory field directly
 #endif
-      t_tot += usecond();
+      x.t_tot += usecond();
       if ( GridLogPerformance.isActive() ) {
 	std::cout << GridLogPerformance << "PaddedCell::ExchangePeriodicFaces: " << nf
 		  << " faces, " << nface_sites*sizeof(vobj)/1.0e6 << " MB, comms "
-		  << t_comms/1000 << " ms, total " << t_tot/1000 << " ms" << std::endl;
+		  << t_comms/1000 << " ms, total " << x.t_tot/1000 << " ms" << std::endl;
       }
-      return out;
     }
   }
   // expand up one dim at a time

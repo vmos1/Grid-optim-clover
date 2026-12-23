@@ -256,6 +256,162 @@ public:
     }
   }
 
+  ///////////////////////////////////////////////////////////////////////////
+  // Overlap of the halo exchange with the multiply (SetCommsOverlap).
+  //
+  // A site whose stencil reads no halo site can be gathered and multiplied
+  // as soon as the interior of the padded field is copied, while the
+  // messages are in flight; the remaining sites follow once the halo is
+  // filled.  Each site's gather and GEMM are those of the unsplit apply, so
+  // the result is the same.  The gathers read the padded field itself, which
+  // for an unvectorised field has the layout of the B buffer, so the copy
+  // into that buffer is not needed.  Applies to the folded organisation of a
+  // one-hop stencil on an unvectorised coarse space (a multigrid's coarse
+  // levels at few right-hand sides) when some site reads no halo; otherwise
+  // the apply is not split.
+  ///////////////////////////////////////////////////////////////////////////
+  bool CommsOverlap = false;
+  void SetCommsOverlap(bool on) { CommsOverlap = on; }
+
+  struct SiteSubset {
+    int32_t nsites = 0;
+    deviceVector<int32_t>                          site;  // unpadded site indices
+    std::vector<deviceVector<CoarseBLASScalar *> > AKP;   // per chunk, per subset site
+    std::vector<deviceVector<CoarseBLASScalar *> > BKP;   // per chunk, per subset site
+    deviceVector<CoarseBLASScalar *>               CP;
+    void clear(void)
+    {
+      nsites = 0;
+      site.resize(0);
+      for(auto &v : AKP) v.resize(0);
+      AKP.resize(0);
+      for(auto &v : BKP) v.resize(0);
+      BKP.resize(0);
+      CP.resize(0);
+    }
+  };
+  SiteSubset SitesInner;    // read no halo site
+  SiteSubset SitesSurface;  // read at least one
+
+  bool OverlapApplies(void)
+  {
+    return CommsOverlap && KFold && (geom.Hops()==1) && (CComplex::Nsimd()==1)
+        && (SitesInner.nsites > 0);
+  }
+
+  typedef std::vector<CoarseBLASScalar *> HostPointerTable;
+  static void UploadPointers(const HostPointerTable &host,deviceVector<CoarseBLASScalar *> &dev)
+  {
+    dev.resize(host.size());
+    if ( host.size() ) {
+      acceleratorCopyToDevice((void *)&host[0],(void *)&dev[0],host.size()*sizeof(CoarseBLASScalar *));
+    }
+  }
+
+  // Pointer tables of the folded GEMM restricted to the listed sites, in the
+  // order of the list.  They point into the same matrix, gather and output
+  // buffers as the full tables.
+  void FillSiteSubset(SiteSubset &S,const std::vector<int32_t> &list,int nrhs)
+  {
+    const int np = geom.npoint;
+    S.nsites = list.size();
+    if ( S.nsites == 0 ) return;
+    S.site.resize(S.nsites);
+    acceleratorCopyToDevice((void *)&list[0],(void *)&S.site[0],S.nsites*sizeof(int32_t));
+    S.AKP.resize(KChunks());
+    S.BKP.resize(KChunks());
+    for(int g=0;g<KChunks();g++){
+      const int legs = KLegs(g);
+      HostPointerTable a(S.nsites), b(S.nsites);
+      for(int32_t k=0;k<S.nsites;k++){
+	uint64_t ss = list[k];
+	a[k] = (CoarseBLASScalar *)&BLAS_Amat[ss*np + (uint64_t)g*KFold];
+	b[k] = &BLAS_BK[ss*nrhs*legs*nbasis];
+      }
+      UploadPointers(a,S.AKP[g]);
+      UploadPointers(b,S.BKP[g]);
+    }
+    HostPointerTable c(S.nsites);
+    for(int32_t k=0;k<S.nsites;k++) c[k] = (CoarseBLASScalar *)&BLAS_C[(uint64_t)list[k]*nrhs];
+    UploadPointers(c,S.CP);
+  }
+
+  // Split the unpadded sites by whether any stencil point reads the halo,
+  // walking the padded volume as SetGrid's neighbour table does.
+  void BuildSiteSubsets(const std::vector<GeneralStencilEntry> &entries,
+			int32_t padded_sites,int32_t unpadded_sites,int nrhs)
+  {
+    SitesInner.clear();
+    SitesSurface.clear();
+    if ( !( KFold && (geom.Hops()==1) && (CComplex::Nsimd()==1) ) ) return;
+    Coordinate pld   = CellD.grids.back()->LocalDimensions();
+    Coordinate ld    = _CoarseGrid->LocalDimensions();
+    Coordinate procs = _CoarseGrid->ProcessorGrid();
+    const int nd = ld.size();
+    std::vector<int32_t> inner, surface;
+    int32_t j=0;
+    for(int32_t s=0;s<padded_sites;s++){
+      int ghost_zone=0;
+      for(int point=0;point<geom.npoint;point++){
+	if ( entries[s*geom.npoint+point]._wrap ) ghost_zone=1;
+      }
+      if ( ghost_zone ) continue;
+      int halo=0;
+      for(int point=0;point<geom.npoint;point++){
+	Coordinate c;
+	Lexicographic::CoorFromIndex(c,(int64_t)entries[s*geom.npoint+point]._offset,pld);
+	for(int d=0;d<nd;d++){
+	  int off = (procs[d] > 1) ? CellD.depth : 0;
+	  if ( c[d] < off || c[d] >= off+ld[d] ) halo=1;
+	}
+      }
+      if ( halo ) surface.push_back(j);
+      else        inner.push_back(j);
+      j++;
+    }
+    GRID_ASSERT(j==unpadded_sites);
+    FillSiteSubset(SitesInner,inner,nrhs);
+    FillSiteSubset(SitesSurface,surface,nrhs);
+  }
+
+  // Gather and multiply the sites of one subset, reading the neighbours from
+  // `base`, a field laid out as the B buffer.
+  void MultiplySiteSubset(SiteSubset &S,const CoarseBLASScalar *base,int64_t nrhs,GridBLAS &BLAS)
+  {
+    if ( S.nsites == 0 ) return;
+    const int     nb   = nbasis;
+    const int64_t ns   = (int64_t)_CoarseGrid->lSites();
+    const int64_t nsub = S.nsites;
+    CoarseBLASScalar       * const bk = &BLAS_BK[0];
+    CoarseBLASScalar * const * const bp = &BLAS_BPflat[0];
+    const CoarseBLASScalar * const b0 = (const CoarseBLASScalar *)&BLAS_B[0];
+    const int32_t          * const site = &S.site[0];
+    for(int g=0;g<KChunks();g++){
+      const int64_t legs = KLegs(g);
+      const int64_t leg0 = (int64_t)g*KFold;
+      { GRID_TRACE("CoarseLegGather");
+	accelerator_forNB(idx, nsub*legs*nrhs, 1, {
+	    int64_t j  = idx % nrhs;          // right hand side  (column)
+	    int64_t t  = idx / nrhs;
+	    int64_t l  = t % legs;            // leg within the chunk
+	    int64_t ss = site[t / legs];      // site
+	    const CoarseBLASScalar *src = base + (bp[(leg0+l)*ns + ss] - b0) + j*nb;
+	    CoarseBLASScalar       *dst = bk + ((ss*nrhs + j)*legs + l)*nb;
+	    for(int i=0;i<nb;i++) dst[i] = src[i];
+	  });
+	BLAS.streamOrdered();   // the GEMM reads the gather
+      }
+      RealD c = (g==0) ? 0.0 : 1.0;
+      BLAS.gemmBatched(nbasis,nrhs,legs*nbasis,
+		       CoarseBLASScalar(1.0),
+		       S.AKP[g],
+		       S.BKP[g],
+		       CoarseBLASScalar(c),
+		       S.CP);
+      if ( g+1 < KChunks() ) BLAS.streamOrdered();
+    }
+  }
+
   ///////////////////////
   // Interface
   ///////////////////////
@@ -417,6 +573,8 @@ public:
     }
     BLAS_BP.resize(0);
     BLAS_CP.resize(0);
+    SitesInner.clear();
+    SitesSurface.clear();
   }
 
   ///////////////////////////////////////////////////////////////////////////
@@ -597,6 +755,13 @@ public:
     for(int p=0;p<geom.npoint;p++) upload(bp[p],BLAS_BP[p]);
     for(int g=0;g<ng;g++)          upload(bpg[g],BLAS_BPg[g]);
     upload(bpflat,BLAS_BPflat);
+
+    BuildSiteSubsets(entries,padded_sites,unpadded_sites,nrhs);
+    if ( CommsOverlap ) {
+      std::cout << GridLogMessage << "MultiGeneralCoarsenedOperator: comms overlap "
+		<< ( OverlapApplies() ? "on" : "off" ) << ", " << SitesInner.nsites << " of "
+		<< unpadded_sites << " sites read no halo" << std::endl;
+    }
   }
   // sync=0: the copy is left in flight on the compute stream (M, where only
   // device work on that stream follows); the default, sync=1, waits for it.
@@ -1177,6 +1342,11 @@ public:
       GRID_ASSERT(in.Grid() == _CoarseGridMulti);
     }
 
+    if ( OverlapApplies() ) {
+      MOverlap(in,out);
+      return;
+    }
+
     GRID_TRACE("CoarseMult");
     t_tot=-usecond();
     t_exch=-usecond();
@@ -1347,6 +1517,39 @@ public:
     //    std::cout << GridLogMessage<<"Coarse overall flops/s "<< flops/t_tot<<" mflop/s"<<std::endl;
     //    std::cout << GridLogMessage<<"Coarse total bytes   "<< bytes/1e6<<" MB"<<std::endl;
   };
+  // M with the halo exchange overlapping the sites that do not read the halo
+  // (see SetCommsOverlap).  Same result as the unsplit apply.
+  void MOverlap(const CoarseVector &in, CoarseVector &out)
+  {
+    if constexpr ( CComplex::Nsimd() != 1 ) {
+      GRID_ASSERT(0);   // OverlapApplies() excludes a vectorised coarse space
+    } else {
+    static_assert(sizeof(Cvec)==sizeof(calcVector),
+		  "an unvectorised coarse field has the layout of the B buffer");
+    GRID_TRACE("CoarseMult");
+    const int64_t nrhs = _Nrhs;
+    PaddedCellFacesExchange<Cvec> x;
+    const CoarseVector &pin = [&]() -> const CoarseVector & { GRID_TRACE("CoarseExchangeBegin");
+                              return CellMulti->ExchangePeriodicFacesBegin(in,PadStage,x); }();
+    GridBLAS BLAS;
+    BLAS.streamOrdered();   // the gathers read the padded field's interior
+    { GRID_TRACE("CoarseInnerGEMM");
+      autoView(pin_v,pin,AcceleratorRead);
+      MultiplySiteSubset(SitesInner,(const CoarseBLASScalar *)&pin_v[0],nrhs,BLAS);
+    }
+    { GRID_TRACE("CoarseExchangeComplete");
+      CellMulti->ExchangePeriodicFacesComplete(x);
+    }
+    { GRID_TRACE("CoarseSurfaceGEMM");
+      autoView(pin_v,pin,AcceleratorRead);
+      MultiplySiteSubset(SitesSurface,(const CoarseBLASScalar *)&pin_v[0],nrhs,BLAS);
+    }
+    BLAS.streamOrdered();   // the copy below reads C
+    { GRID_TRACE("CoarseBLASToGrid");
+      BLAStoGrid(out,BLAS_C);   // waits
+    }
+    }
+  }
   virtual  void Mdiag    (const Field &in, Field &out){ GRID_ASSERT(0);};
   virtual  void Mdir     (const Field &in, Field &out,int dir, int disp){assert(0);};
   virtual  void MdirAll  (const Field &in, std::vector<Field> &out){assert(0);};

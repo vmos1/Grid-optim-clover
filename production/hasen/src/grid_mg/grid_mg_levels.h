@@ -204,6 +204,7 @@ class GridMGLevels {
 
     // ---- level 1: coarsen the fp32 Schur operator; the projector keeps the basis ----------
     L1_.reset(new Level1Op(*geom1_, Coarse1_.get()));
+    L1_->SetCommsOverlap(p.coarse_overlap);
     P1_.reset(new Projector1());
     {
       std::vector<LatticeFermionF> sub(l1_vectors);
@@ -229,6 +230,7 @@ class GridMGLevels {
 
     // ---- level 2: coarsen A1 + coarse_shift (multiRHS form, batch in the rhs direction) -----
     L2_.reset(new Level2Op(*geom2_, Coarse2_.get()));
+    L2_->SetCommsOverlap(p.coarse_overlap);
     P2_.reset(new Projector2());
     CoarsenLevel2(psi);
     linop2_.reset(new NonHermitianLinearOperator<Level2Op, CoarseVector2>(*L2_));
