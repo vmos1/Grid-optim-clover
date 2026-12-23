@@ -236,7 +236,8 @@ struct ForceNormObserver : public HmcObservable<LatticeGaugeField> {
 // trajectory ended, so it rebuilds cold before the next multigrid solve, the next trajectory's
 // first (its heatbath). An observable because the trajectory loop is Grid's
 // (HybridMonteCarlo::evolve calls every observable between trajectories, after the
-// accept/reject); listed only when the switch is on.
+// accept/reject); listed only when the switch is on, or GRID_MG_CHRONO is (the report also
+// ends the rung solvers' predictor histories).
 // ---------------------------------------------------------------------------
 struct GridMGTrajResetObserver : public HmcObservable<LatticeGaugeField> {
   GridMGHierarchy *H = nullptr;
@@ -676,6 +677,7 @@ int main(int argc, char **argv) {
         GridMGRungSolver[k] = std::make_unique<GridMGSchurSolver>(
             *GridMGH, cg_tol_drv, Odd, "PF" + std::to_string(k), k == k0,
             grid_mg_dense_rungs.count(k) > 0);
+        GridMGRungSolver[k]->EnableChrono(GridMGH->Params().chrono);  // GRID_MG_CHRONO
       }
       std::cout << GridLogMessage << "[Ladder] Grid-MG hierarchy: donor rung " << k0
                 << " mass=" << ladder[k0] << " cb=Odd fp32, outer fp64 FGCR tol=" << cg_tol_drv
@@ -1855,9 +1857,10 @@ int main(int argc, char **argv) {
   PlaquetteLogger<PeriodicGimplR> plaqLog;
   PolyakovLogger<PeriodicGimplR>  polyLog;
   std::vector<HmcObservable<LatticeGaugeField> *> Obs = {&ForceObs, &plaqLog, &polyLog};
-  // GRID_MG_TRAJ_RESET: the hierarchy's per-trajectory cold rebuild (observer above).
+  // GRID_MG_TRAJ_RESET: the hierarchy's per-trajectory cold rebuild (observer above); with
+  // GRID_MG_CHRONO the same report also ends the rung solvers' predictor histories.
   GridMGTrajResetObserver gridMGTrajReset;
-  if (GridMGH && GridMGH->Params().traj_reset) {
+  if (GridMGH && (GridMGH->Params().traj_reset || GridMGH->Params().chrono > 0)) {
     gridMGTrajReset.H = GridMGH.get();
     Obs.push_back(&gridMGTrajReset);
   }

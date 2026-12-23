@@ -416,10 +416,15 @@ class GridMGHierarchy {
   // standalone test, FORCES_ONLY) gets no trajectory reset, only the soft tier.
   void NoteTrajectoryEnd()
   {
+    ++trajectory_ends_;  // the rung solvers' predictor histories end here too
     if (!params_.traj_reset || !built_) return;
     needs_build_ = true;
     traj_reset_due_ = true;
   }
+  // How many trajectory ends were reported (NoteTrajectoryEnd), whatever traj_reset says.
+  long long TrajectoryEnds() const { return trajectory_ends_; }
+  // The fp32 red-black grid of the fine operator.
+  GridRedBlackCartesian *RBGridF() const { return RBGridF_; }
   // Hard tier: rebuild now, on the fp32 operator's current gauge field.
   void ForceRebuildNow()
   {
@@ -699,6 +704,7 @@ class GridMGHierarchy {
   bool soft_due_ = false;        // a soft trigger, made due by the SetGauge after it
   bool recoarsen_due_ = false;   // GRID_MG_RECOARSEN_EVERY
   bool traj_reset_due_ = false;  // GRID_MG_TRAJ_RESET (with needs_build_)
+  long long trajectory_ends_ = 0;  // NoteTrajectoryEnd calls
   int soft_trigger_gen_ = 0;
   int last_action_ = GridMGParams::kRebuild;
   int last_action_gen_ = 0;

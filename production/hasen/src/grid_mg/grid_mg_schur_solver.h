@@ -28,6 +28,16 @@
 // mass ladder[k+1], and the contract is the same (Vpc^dag Vpc)^-1 on Odd; the outer GCR runs on
 // that linop, so only the preconditioner is at the donor mass. Built non-donor at cg_tol_act
 // with ImportIfHierarchyStale() (below).
+//
+// Chronological predictor (EnableChrono, GRID_MG_CHRONO=N; the derivative/action solvers only):
+// before the two solves, from the last N solutions of (Mpc^dag Mpc) sol = src on this
+// trajectory (ChronoForecastHistory, Grid's Forecast.h; history in single precision): sol0,
+// the minimal-residual extrapolation (least |Mpc (sol - sol0)|, the second solve's starting
+// residual), and sol1, the least-squares one (least |src - Mpc^dag Mpc sol1|, the first
+// solve's). The first solve starts from y0 = g5 Mpc sol1 (y = g5 Mpc sol exactly), the second
+// from sol0, and sol joins the history. The history is forgotten whenever the
+// hierarchy has been told of a trajectory end since the last call. The tolerance and the
+// true-residual check are those of a zero guess; a hard-tier re-solve starts from zero.
 
 #pragma once
 
@@ -90,6 +100,17 @@ class GridMGSchurSolver : public RungSolverBase {
     H_.TrackGauge();
   }
 
+  // Start every call from the extrapolation of the last `depth` solutions (0 = off).
+  void EnableChrono(int depth)
+  {
+    if (depth <= 0) {
+      chrono_.reset();
+      return;
+    }
+    chrono_.reset(new ChronoForecastHistory<LatticeFermionD, LatticeFermionF>(depth, H_.RBGridF()));
+    chrono_ends_ = H_.TrajectoryEnds();
+  }
+
   void SetGauge(const LatticeGaugeField &U) override
   {
     if (H_.Params().diag_hmc) {
@@ -129,22 +150,47 @@ class GridMGSchurSolver : public RungSolverBase {
 
     Gamma G5(Gamma::Algebra::Gamma5);
     GridBase *grid = src.Grid();
+    LatticeFermion y(grid);
+    y.Checkerboard() = cb_;
+    sol.Checkerboard() = cb_;
+
+    // Chronological predictor: sol0 into sol, y0 = g5 Mpc sol0 into y.
+    bool guess = false;
+    chrono_used_ = 0;
+    chrono_seconds_ = 0.0;
+    if (chrono_) {
+      const double t0 = usecond();
+      if (H_.TrajectoryEnds() != chrono_ends_) {
+        chrono_->Reset();
+        chrono_ends_ = H_.TrajectoryEnds();
+      }
+      LatticeFermion lsq(grid);
+      chrono_used_ = (*chrono_)(linop, src, sol, lsq);
+      if (chrono_used_ > 0) {
+        LatticeFermion t(grid);
+        t.Checkerboard() = cb_;
+        linop.Op(lsq, t);
+        y = G5 * t;
+        y.Checkerboard() = cb_;
+        guess = true;
+      }
+      chrono_seconds_ = (usecond() - t0) / 1.0e6;
+    }
 
     // y = g5 Mpc^-1 (g5 src)
     LatticeFermion b1(grid);
     b1 = G5 * src;
     b1.Checkerboard() = cb_;
-    LatticeFermion y(grid);
-    y.Checkerboard() = cb_;
-    last_[0] = Solve(linop, b1, y, 1);
+    last_[0] = Solve(linop, b1, y, 1, guess);
 
     // sol = Mpc^-1 y
     LatticeFermion b2(grid);
     b2 = G5 * y;
     b2.Checkerboard() = cb_;
+    last_[1] = Solve(linop, b2, sol, 2, guess);
     sol.Checkerboard() = cb_;
-    last_[1] = Solve(linop, b2, sol, 2);
-    sol.Checkerboard() = cb_;
+
+    if (chrono_) chrono_->Add(sol);
   }
 
   // Diagnostics of the most recent call; which = 1 (the g5 solve) or 2.
@@ -195,16 +241,17 @@ class GridMGSchurSolver : public RungSolverBase {
     return dense_ ? GridMGHierarchy::Bottom::Dense : GridMGHierarchy::Bottom::GCR;
   }
 
-  // One Mpc solve from a zero guess with its true-residual check. No tier logic.
+  // One Mpc solve, from a zero guess or (guess) from x as given, with its true-residual check.
+  // No tier logic.
   SolveStats SolveOnce(LinearOperatorBase<LatticeFermion> &linop, const LatticeFermion &b,
-                       LatticeFermion &x, RealD bnorm2)
+                       LatticeFermion &x, RealD bnorm2, bool guess)
   {
     SolveStats st;
     const double t0 = usecond();
-    x = Zero();
+    if (!guess) x = Zero();
     x.Checkerboard() = b.Checkerboard();
     // Grid's outer Krylov on the chain of this solver's coarsest level.
-    st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, CoarsestLevel(), name_);
+    st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, CoarsestLevel(), name_, guess);
 
     LatticeFermion r(b.Grid());
     r.Checkerboard() = b.Checkerboard();
@@ -216,7 +263,7 @@ class GridMGSchurSolver : public RungSolverBase {
   }
 
   SolveStats Solve(LinearOperatorBase<LatticeFermion> &linop, const LatticeFermion &b,
-                   LatticeFermion &x, int which)
+                   LatticeFermion &x, int which, bool guess)
   {
     const GridMGParams &p = H_.Params();
     const RealD bnorm2 = norm2(b);
@@ -225,8 +272,17 @@ class GridMGSchurSolver : public RungSolverBase {
       x.Checkerboard() = b.Checkerboard();
       return SolveStats();
     }
+    // GRID_MG_VERBOSE >= 2: the starting residual |b - Mpc x0| / |b| of a predicted guess.
+    guess_res_[which - 1] = -1.0;
+    if (guess && p.verbose >= 2) {
+      LatticeFermion r(b.Grid());
+      r.Checkerboard() = b.Checkerboard();
+      linop.Op(x, r);
+      r = b - r;
+      guess_res_[which - 1] = std::sqrt(norm2(r) / bnorm2);
+    }
     const long long fine0 = H_.Counts().fine, coarse0 = H_.Counts().coarse;
-    SolveStats st = SolveOnce(linop, b, x, bnorm2);
+    SolveStats st = SolveOnce(linop, b, x, bnorm2, guess);
     Log(which, st, fine0, coarse0, "");
 
     if (st.iterations >= p.threshold_count) H_.NotePendingRebuild();
@@ -239,7 +295,7 @@ class GridMGSchurSolver : public RungSolverBase {
       const double seconds_before = st.seconds;
       H_.ForceRebuildNow();
       const long long fine1 = H_.Counts().fine, coarse1 = H_.Counts().coarse;
-      st = SolveOnce(linop, b, x, bnorm2);
+      st = SolveOnce(linop, b, x, bnorm2, false);
       st.seconds += seconds_before;
       st.rebuilt = true;
       Log(which, st, fine1, coarse1, " (re-solve after hard-tier rebuild)");
@@ -265,7 +321,15 @@ class GridMGSchurSolver : public RungSolverBase {
               << st.seconds << " gen " << H_.Generation() << " build " << H_.Builds()
               << " op_applies fine " << (H_.Counts().fine - fine0) << " coarse "
               << (H_.Counts().coarse - coarse0) << suffix
-              << (dense_ ? " bottom dense" : " bottom gcr") << std::endl;
+              << (dense_ ? " bottom dense" : " bottom gcr");
+    // The predictor's share, on the call's first solve (the forecast precedes both).
+    if (chrono_) {
+      std::cout << " chrono " << chrono_used_ << "/" << chrono_->Depth() << " dropped "
+                << (chrono_used_ ? chrono_->Dropped() : 0) << " forecast_s "
+                << (which == 1 ? chrono_seconds_ : 0.0);
+      if (guess_res_[which - 1] >= 0.0) std::cout << " guess_res " << guess_res_[which - 1];
+    }
+    std::cout << std::endl;
   }
 
   GridMGHierarchy &H_;
@@ -279,6 +343,13 @@ class GridMGSchurSolver : public RungSolverBase {
   long long stale_imports_ = 0;
   SolveStats last_[2];
   GaugeFingerprint diag_fpU_;  // GRID_MG_DIAG_HMC: the U of this solver's last SetGauge
+  // Chronological predictor (EnableChrono): history, the hierarchy's trajectory-end count it
+  // belongs to, and the last call's vectors used and forecast seconds.
+  std::unique_ptr<ChronoForecastHistory<LatticeFermionD, LatticeFermionF>> chrono_;
+  long long chrono_ends_ = 0;
+  int chrono_used_ = 0;
+  double chrono_seconds_ = 0.0;
+  RealD guess_res_[2] = {-1.0, -1.0};  // GRID_MG_VERBOSE >= 2, per solve of the last call
 };
 
 }  // namespace Grid

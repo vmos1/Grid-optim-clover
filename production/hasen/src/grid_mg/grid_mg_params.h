@@ -142,6 +142,14 @@ struct GridMGParams {
   // reversibility turning point); elsewhere (test_grid_mg_odd, FORCES_ONLY) it does nothing.
   bool traj_reset = true;      // GRID_MG_TRAJ_RESET  1 (default) | 0
 
+  // ---- chronological predictor ----
+  // A rung's derivative and action solves start from the minimal-residual extrapolation of
+  // its last N solutions (ChronoForecastHistory, Grid/algorithms/approx/Forecast.h; history
+  // in single precision) instead of zero. The heatbath solvers never use it. The history is
+  // forgotten at every trajectory end the program reports (NoteTrajectoryEnd), whatever
+  // traj_reset says. Not bit-identical to 0: the solution changes within the tolerance.
+  int chrono = 0;              // GRID_MG_CHRONO  N >= 0 (0 = off, the default)
+
   // ---- setup RNG and logging ----
   int seed = 4711;  // GRID_MG_SEED  the setup RNGs are reseeded from it at EVERY build
   // GRID_MG_VERBOSE: 0 = the banners, one line per setup action (build, recoarsen, refresh) with
@@ -220,6 +228,7 @@ struct GridMGParams {
     // Printed only when not the default, so a default run's banner is unchanged.
     if (stencil1_hops != 1 || stencil2_hops != 1)
       os << " | stencil L1 " << StencilName(stencil1_hops) << " L2 " << StencilName(stencil2_hops);
+    if (chrono != 0) os << " | chrono " << chrono;
     return os.str();
   }
 
@@ -318,7 +327,8 @@ struct GridMGParams {
         "GRID_MG_THRESHOLD_COUNT", "GRID_MG_RSD_TOL_FACTOR", "GRID_MG_SEED", "GRID_MG_VERBOSE",
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
         "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN", "GRID_MG_REFRESH_ROUNDS",
-        "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2", "GRID_MG_TRAJ_RESET"};
+        "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2", "GRID_MG_TRAJ_RESET",
+        "GRID_MG_CHRONO"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -390,6 +400,9 @@ struct GridMGParams {
     get_int("GRID_MG_RECOARSEN_EVERY", p.recoarsen_every);
     get_bool("GRID_MG_KEEP_LEVEL2", p.keep_level2);
     get_bool("GRID_MG_TRAJ_RESET", p.traj_reset);
+    get_int("GRID_MG_CHRONO", p.chrono);
+    if (p.chrono < 0 || p.chrono > 16)
+      fail("GRID_MG_CHRONO", std::to_string(p.chrono).c_str(), "must be 0 to 16");
 
     // Sanity: values that would hang or silently misbehave.
     auto positive = [&](const char *name, long x) {

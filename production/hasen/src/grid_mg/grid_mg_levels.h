@@ -354,22 +354,24 @@ class GridMGLevels {
   }
   bool Has(Bottom b) const { return b == Bottom::Dense ? with_dense_ : with_gcr_; }
 
-  // One fp64 Mpc solve of linop x = b from a zero guess at tolerance tol: Grid's outer Krylov
-  // (MrhsPGCRNonHermitian, Nrhs 1, GridMGParams' outer restart length) preconditioned by the
-  // chain of the chosen coarsest level. Returns the outer iteration count. The caller checks the
-  // true residual. The PGCR classes print every step on GridLogMessage, which --log cannot turn
-  // off: muted for the solve, restored after. MrhsPGCR applies the operator once more at
-  // convergence for its own (muted) log line.
+  // One fp64 Mpc solve of linop x = b at tolerance tol (relative to |b|), from a zero guess or,
+  // with guess, from x as given: Grid's outer Krylov (MrhsPGCRNonHermitian, Nrhs 1,
+  // GridMGParams' outer restart length) preconditioned by the chain of the chosen coarsest
+  // level. Returns the outer iteration count. The caller checks the true residual. The PGCR
+  // classes print every step on GridLogMessage, which --log cannot turn off: muted for the
+  // solve, restored after. MrhsPGCR applies the operator once more at convergence for its own
+  // (muted) log line.
   int OuterSolve(LinearOperatorBase<LatticeFermionD> &linop, const LatticeFermionD &b,
-                 LatticeFermionD &x, RealD tol, Bottom bottom, const std::string &name)
+                 LatticeFermionD &x, RealD tol, Bottom bottom, const std::string &name,
+                 bool guess = false)
   {
     const GridMGParams &p = params_;
-    x = Zero();
+    if (!guess) x = Zero();
     x.Checkerboard() = b.Checkerboard();
     MrhsPGCRNonHermitian<LatticeFermionD> gcr(tol, p.outer_maxiter, linop, Preconditioner(bottom),
                                               p.outer_mmax, p.outer_nstep);
     gcr.Name("Fouter " + name);
-    gcr.SetZeroGuess(1);
+    gcr.SetZeroGuess(guess ? 0 : 1);
     std::vector<LatticeFermionD> vb(1, b), vx(1, x);
     {
       MuteSolverLog mute;
