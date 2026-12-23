@@ -109,6 +109,12 @@ struct GridMGParams {
   int coarse2_maxiter = 1;       // GRID_MG_COARSE2_MAXITER
   int coarse2_mmax = 4;          // GRID_MG_COARSE2_MMAX
   int coarse2_nstep = 4;         // GRID_MG_COARSE2_NSTEP
+  // The GCR coarsest-level solve as s-step minimal residual (CommunicationAvoidingGCR):
+  // coarse2_nstep operator applications and ONE global sum per cycle, coarse2_maxiter cycles;
+  // of the k <= coarse2_nstep step iterates it keeps the first below coarse2_tol (coarse2_mmax
+  // unused). The same iterate as full GCR in exact arithmetic when coarse2_mmax >=
+  // coarse2_nstep; rounding differs.
+  bool coarse2_ca = false;       // GRID_MG_COARSE2_CA  0 (default) | 1
 
   // ---- outer: fp64 MrhsPGCRNonHermitian on the action's own linop; tol from the action ----
   int outer_maxiter = 1000;  // GRID_MG_OUTER_MAXITER  restart cycles
@@ -232,6 +238,7 @@ struct GridMGParams {
     if (stencil1_hops != 1 || stencil2_hops != 1)
       os << " | stencil L1 " << StencilName(stencil1_hops) << " L2 " << StencilName(stencil2_hops);
     if (gcr_reduce != 0) os << " | gcr_reduce " << ReduceName(gcr_reduce);
+    if (coarse2_ca) os << " | coarse2_ca 1";
     return os.str();
   }
 
@@ -331,7 +338,7 @@ struct GridMGParams {
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
         "GRID_MG_GCR_REDUCE", "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN",
         "GRID_MG_REFRESH_ROUNDS", "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2",
-        "GRID_MG_TRAJ_RESET"};
+        "GRID_MG_TRAJ_RESET", "GRID_MG_COARSE2_CA"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -372,6 +379,7 @@ struct GridMGParams {
     get_int("GRID_MG_COARSE2_MAXITER", p.coarse2_maxiter);
     get_int("GRID_MG_COARSE2_MMAX", p.coarse2_mmax);
     get_int("GRID_MG_COARSE2_NSTEP", p.coarse2_nstep);
+    get_bool("GRID_MG_COARSE2_CA", p.coarse2_ca);
     get_int("GRID_MG_OUTER_MAXITER", p.outer_maxiter);
     get_int("GRID_MG_OUTER_MMAX", p.outer_mmax);
     get_int("GRID_MG_OUTER_NSTEP", p.outer_nstep);

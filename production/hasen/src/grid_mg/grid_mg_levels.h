@@ -128,6 +128,7 @@ class GridMGLevels {
   typedef PrecGeneralisedConjugateResidualNonHermitian<LatticeFermionF> PGCRF;
   typedef PrecGeneralisedConjugateResidualNonHermitian<CoarseVector1> PGCR1;
   typedef PrecGeneralisedConjugateResidualNonHermitian<CoarseVector2> PGCR2;
+  typedef CommunicationAvoidingGCR<CoarseVector2> CAGCR2;
   typedef MrhsTwoLevelMG<LatticeFermionF, CoarseVector1, PGCRF, Projector1> VCycleF;
   typedef MrhsCoarseThreeLevelPrec<CoarseVector1, CoarseVector2> VCycle1;
   typedef MrhsMixedPrecPreconditioner<LatticeFermionD, LatticeFermionF> Seam;
@@ -255,12 +256,24 @@ class GridMGLevels {
       gcrBottom_->Name("Cbottom");
       gcrBottom_->SetZeroGuess(1);
       gcrBottom_->SetReductionMode(p.gcr_reduce);
+      // GRID_MG_COARSE2_CA: the same coarsest-level solve as s-step minimal residual, s =
+      // coarse2_nstep, coarse2_maxiter cycles, one global sum per cycle; the iterate kept is
+      // the first of the k <= s step ones below coarse2_tol, as GCR's stopping test.
+      if (p.coarse2_ca) {
+        caBottom_.reset(new CAGCR2(*shifted2_, p.coarse2_nstep, p.coarse2_maxiter));
+        caBottom_->Name("Cbottom");
+        caBottom_->SetZeroGuess(1);
+        caBottom_->SetTolerance(p.coarse2_tol);
+      }
     }
 
     // ---- the solve chains, one per coarsest level ---------------------------------------
     shiftedSchurF_.reset(new ShiftedLinearOperator<LatticeFermionF>(p.smoother_shift, countedSchurF_));
     if (with_dense_) MakeChain(chains_[0], *denseSolve_);
-    if (with_gcr_) MakeChain(chains_[1], *gcrBottom_);
+    if (with_gcr_) {
+      if (caBottom_) MakeChain(chains_[1], *caBottom_);
+      else MakeChain(chains_[1], *gcrBottom_);
+    }
     const double t5 = Sync();
     MemLogStep("chains");
 
@@ -725,6 +738,7 @@ class GridMGLevels {
     chains_[1].reset();
     chains_[0].reset();
     shiftedSchurF_.reset();
+    caBottom_.reset();
     gcrBottom_.reset();
     denseSolve_.reset();
     shifted2_.reset();
@@ -790,6 +804,7 @@ class GridMGLevels {
   std::unique_ptr<DenseBottom> dense_;
   std::unique_ptr<MrhsDenseCCSolve<DenseBottom, CoarseVector2>> denseSolve_;
   std::unique_ptr<PGCR2> gcrBottom_;
+  std::unique_ptr<CAGCR2> caBottom_;  // GRID_MG_COARSE2_CA, replaces gcrBottom_ in the chain
   std::unique_ptr<ShiftedLinearOperator<LatticeFermionF>> shiftedSchurF_;
   Chain chains_[2];  // [Dense, GCR]
   // GRID_MG_KEEP_LEVEL2: the raw level-2 vectors of the last build or regeneration (empty when
