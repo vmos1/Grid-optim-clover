@@ -39,7 +39,7 @@
 # A fresh chain needs GAUGE_START (default hot here); with RESUME_FROM the chain continues and
 # GAUGE_START is not passed.
 # Optional at submission: PHASE, RUN (default lq3_l72_<phase>), TAG (suffix for the run name),
-# RESUME_FROM, RESUME_TRAJ, GAUGE_START, HMC_SEED_OFFSET, N_TRAJ, NO_METROP, MDSTEPS, TRAJL, LADDER, RAT_LO, RAT_HI,
+# RESUME_FROM, RESUME_TRAJ, GAUGE_START, HMC_SEED_OFFSET, N_TRAJ, NO_METROP, MDSTEPS, TRAJL, LADDER, TAIL_LEVEL, RAT_LO, RAT_HI,
 # RAT_DEGREE, RAT_BOUNDS_CHECK_FREQ, RAT_BOUNDS_CHECK_ABORT, TIMEOUT_MIN, MPI_GEOM (default
 # 3.2.2.4), HASEN_GRID_* and
 # GRID_MG_* (routes, speed-ups, multigrid blocks), BIN (default the release named below),
@@ -67,7 +67,7 @@ case $PHASE in
   *)      echo "unknown PHASE '$PHASE' (warmup therm none)"; exit 2 ;;
 esac
 USER_ENV=()
-for v in N_TRAJ NO_METROP MDSTEPS TRAJL LADDER RAT_LO RAT_HI RAT_DEGREE RAT_BOUNDS_CHECK_FREQ RAT_BOUNDS_CHECK_ABORT HMC_SEED_OFFSET; do
+for v in N_TRAJ NO_METROP MDSTEPS TRAJL LADDER TAIL_LEVEL RAT_LO RAT_HI RAT_DEGREE RAT_BOUNDS_CHECK_FREQ RAT_BOUNDS_CHECK_ABORT HMC_SEED_OFFSET; do
   [ -z "${!v+x}" ] || USER_ENV+=("$v=${!v}")
 done
 while read -r v; do
@@ -87,7 +87,7 @@ G_MPI=${MPI_GEOM:-3.2.2.4}
 # is passed explicitly below.
 while read -r v; do
   unset "$v"
-done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|WCF_|CKPT_|RAT_|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|NO_METROP$|MDSTEPS$|TRAJL$|LADDER$|RESUME_FROM$|RESUME_TRAJ$|GAUGE_START$|IMPORT_CFG$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$)' || true)
+done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|WCF_|CKPT_|RAT_|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|NO_METROP$|MDSTEPS$|TRAJL$|LADDER$|TAIL_LEVEL$|RESUME_FROM$|RESUME_TRAJ$|GAUGE_START$|IMPORT_CFG$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$)' || true)
 
 echo "---- ${PHASE}: MPI_GEOM=${G_MPI} ${START_ENV[*]} ${CASE_ENV[*]:-} ${USER_ENV[*]:-} ($(date +%T))"
 t0=$SECONDS

@@ -37,6 +37,11 @@
 #                    the earlier run's later trajectories are not part of the new chain
 #   LADDER           Hasenbusch masses, light first, tail last, default
 #                    -0.2423,-0.2385,-0.2320,-0.2180,-0.1870 (ratio rungs 0..3, tail -0.1870)
+#   TAIL_LEVEL       where the tail integrates (the gauge stays at a quarter of the outer step):
+#                    inner (default) = with the gauge, a quarter of the outer step (the Chroma
+#                    placement of the 48^3 baseline); middle = a level of its own at half the
+#                    outer step (the 48^3 W170L12 layout 12/12/24/48, through the driver's
+#                    HASEN_LEVEL_* family); outer = with the ladder at the outer step
 #   MDSTEPS          outer force-gradient steps per trajectory, default 16
 #   TRAJL            trajectory length in MD time, default 1.0; the outer step is TRAJL / MDSTEPS,
 #                    so scale MDSTEPS with TRAJL to keep the step size (and dH) unchanged
@@ -128,6 +133,7 @@ SEED_REQ=${HMC_SEED_OFFSET:-}
 RESUME_FROM=${RESUME_FROM:-}
 RESUME_TRAJ_REQ=${RESUME_TRAJ:-}
 G_LADDER=${LADDER:--0.2423,-0.2385,-0.2320,-0.2180,-0.1870}
+G_TAIL_LEVEL=${TAIL_LEVEL:-inner}
 G_MDSTEPS=${MDSTEPS:-16}
 G_TRAJL=${TRAJL:-1.0}
 G_RAT_LO=${RAT_LO:-7e-4}
@@ -154,6 +160,7 @@ else
   [ -z "$G_START" ] || die "GAUGE_START=$G_START is for a fresh chain; unset it to resume from $RESUME_FROM"
 fi
 [[ "$G_LADDER" =~ ^-?[0-9]*\.?[0-9]+(,-?[0-9]*\.?[0-9]+)+$ ]] || die "LADDER must be a comma list of at least two masses, got '$G_LADDER'"
+[[ "$G_TAIL_LEVEL" =~ ^(inner|middle|outer)$ ]] || die "TAIL_LEVEL must be inner, middle or outer, got '$G_TAIL_LEVEL'"
 [[ "$G_MDSTEPS" =~ ^[1-9][0-9]*$ ]] || die "MDSTEPS must be a positive integer, got '$G_MDSTEPS'"
 [[ "$G_TRAJL" =~ $NUM_RE ]] && awk -v t="$G_TRAJL" 'BEGIN { exit !(t + 0 > 0) }' || die "TRAJL must be a positive number, got '$G_TRAJL'"
 [[ "$G_RAT_LO" =~ $NUM_RE && "$G_RAT_HI" =~ $NUM_RE ]] || die "RAT_LO and RAT_HI must be numbers, got '$G_RAT_LO' and '$G_RAT_HI'"
@@ -220,9 +227,25 @@ IFS=, read -r -a LAD <<< "$G_LADDER"
 awk -v a="${LAD[0]}" -v b="$MASS_LIGHT" 'BEGIN { exit !(a + 0 == b + 0) }' || die "LADDER must start at the light mass $MASS_LIGHT, got ${LAD[0]}"
 NRUNG=$(( ${#LAD[@]} - 1 ))          # ratio rungs 0..NRUNG-1; the last entry is the tail
 export HASEN_LADDER=$G_LADDER
-export HASEN_TAIL_LEVEL=inner
 export INTEGRATOR=ForceGradient
-export GAUGE_INNER_MULT=2
+# The level layout. The driver takes exactly one of two knob families (both set = exit 1): inner
+# and outer are its legacy 2-level layouts (gauge level multiplier 2, so the gauge, and an inner
+# tail, step at a quarter of the outer step); middle is its general family: light and strange on
+# level 0, the tail alone on level 1 (half the outer step), the gauge on level 2 (a quarter), both
+# multipliers 1. LAYOUT_TAIL and LAYOUT_GAUGE go into ALGO and the ENV line; for inner they are the
+# strings this launcher always wrote ("inner", "2"), so ALGO and N_TRAJ=auto carry on unchanged.
+case $G_TAIL_LEVEL in
+  inner|outer)
+    export HASEN_TAIL_LEVEL=$G_TAIL_LEVEL GAUGE_INNER_MULT=2
+    LAYOUT_TAIL=$G_TAIL_LEVEL LAYOUT_GAUGE=2 ;;
+  middle)
+    grep -q -a -F HASEN_LEVEL_TAIL "$BIN" || die "$BIN has no HASEN_LEVEL_* support (TAIL_LEVEL=middle)"
+    unset HASEN_TAIL_LEVEL GAUGE_INNER_MULT
+    export HASEN_LEVEL_LIGHT=0 HASEN_LEVEL_STRANGE=0 HASEN_LEVEL_TAIL=1 HASEN_LEVEL_GAUGE=2
+    export HASEN_LEVEL_MULT_1=1 HASEN_LEVEL_MULT_2=1
+    LAYOUT_TAIL=middle LAYOUT_GAUGE=1,1 ;;
+  *) die "TAIL_LEVEL '$G_TAIL_LEVEL' has no layout" ;;
+esac
 export TRAJL=$G_TRAJL
 export MDSTEPS=$G_MDSTEPS
 export RAT_LO=$G_RAT_LO RAT_HI=$G_RAT_HI RAT_DEGREE=$G_RAT_DEG
@@ -272,7 +295,7 @@ while read -r v; do
 done < <(compgen -e | grep '^HASEN_GRID_' | grep -v -x -E 'HASEN_GRID_(MG_RUNGS|MG_HEATBATH_RUNGS|MIXED_CG_RUNGS|MIXED_CG_HEATBATH_RUNGS)')
 GRID_MG_ENV=$(compgen -e | grep -E '^GRID_MG_' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)
 ROUTES_TAG="mg=${HASEN_GRID_MG_RUNGS:-none}/mghb=${HASEN_GRID_MG_HEATBATH_RUNGS:-none}/mixed=${HASEN_GRID_MIXED_CG_RUNGS:-none}/mixedhb=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"
-ALGO="$HASEN_LADDER:$HASEN_TAIL_LEVEL:$INTEGRATOR:$MDSTEPS:$GAUGE_INNER_MULT:$TRAJL:$RAT_LO/$RAT_HI/$RAT_DEGREE:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE:$ROUTES_TAG:md_double=${HASEN_GRID_STRANGE_MD_DOUBLE:-0}"
+ALGO="$HASEN_LADDER:$LAYOUT_TAIL:$INTEGRATOR:$MDSTEPS:$LAYOUT_GAUGE:$TRAJL:$RAT_LO/$RAT_HI/$RAT_DEGREE:$TUNE_CG_TOL_DERIV/$TUNE_CG_TOL_ACTION/$TUNE_CG_TOL_STRANGE:$ROUTES_TAG:md_double=${HASEN_GRID_STRANGE_MD_DOUBLE:-0}"
 
 # ---- 7. MG geometry check ------------------------------------------------------------------------
 # The multigrid's levels are the lattice / GRID_MG_BLOCK (driver default 4.4.4.4) and that /
@@ -464,8 +487,8 @@ ENV_KV=(
   "RESUME_RNG_CSUM=${PREV_RNG_CSUM:-none}" "RESUME_PLAQ=${PREV_PLAQ:-none}"
   "CKPT_DIR=$CKPT_DIR" "CKPT_FS=lustre2" "CKPT_INTERVAL=$CKPT_INTERVAL"
   "LATT=$LATT" "MPI=$G_MPI" "NODES=$NODES" "NTASKS=$NTASKS"
-  "LADDER=$HASEN_LADDER" "TAIL_LEVEL=$HASEN_TAIL_LEVEL"
-  "INTEGRATOR=$INTEGRATOR" "MDSTEPS=$MDSTEPS" "GAUGE_INNER_MULT=$GAUGE_INNER_MULT" "TRAJL=$TRAJL"
+  "LADDER=$HASEN_LADDER" "TAIL_LEVEL=$LAYOUT_TAIL"
+  "INTEGRATOR=$INTEGRATOR" "MDSTEPS=$MDSTEPS" "GAUGE_INNER_MULT=$LAYOUT_GAUGE" "TRAJL=$TRAJL"
   "MASS_LIGHT=$MASS_LIGHT" "MASS_STRANGE=$MASS_STRANGE" "CSW=$CSW" "BETA=$BETA" "U0=$U0"
   "STOUT_RHO=$STOUT_RHO" "STOUT_NSMEAR=$STOUT_NSMEAR" "RAT=$RAT_LO/$RAT_HI/$RAT_DEGREE"
   "RAT_BOUNDS_CHECK=$RAT_BC_TAG"
