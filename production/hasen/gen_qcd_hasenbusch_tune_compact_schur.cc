@@ -45,6 +45,9 @@
 //   HASEN_GRID_MG_STRONG_RUNGS  Grid-MG rungs whose deriv/action solves use the stronger GCR
 //                  coarsest level (GRID_MG_COARSE2_STRONG_TOL, _MMAX, _NSTEP) in place of the
 //                  dense or the plain GCR one.  Unset or empty = none.
+//   HASEN_GRID_MG_COARSE2_EO_RUNGS  Grid-MG rungs whose deriv/action solves use the GCR
+//                  coarsest level on its even-odd Schur complement.  Unset or empty = none.
+//                  GRID_MG_COARSE_EO=1 does the same for level 1, on every Grid-MG rung.
 //   HASEN_GRID_MIXED_CG_RUNGS  Ratio rungs (none in HASEN_GRID_MG_RUNGS) whose deriv and
 //                  action solves run Grid mixed-precision CG (one solver, cg_tol_drv).
 //   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS  Ratio rungs (none in HASEN_GRID_MG_HEATBATH_RUNGS)
@@ -632,8 +635,24 @@ int main(int argc, char **argv) {
                 << " is also in HASEN_GRID_MG_DENSE_RUNGS; a rung has one coarsest level.\n";
       exit(1);
     }
+  // HASEN_GRID_MG_COARSE2_EO_RUNGS=<csv>, a subset of HASEN_GRID_MG_RUNGS (unset or empty =
+  // none): the deriv/action solves of these rungs run the GCR coarsest level on its even-odd
+  // Schur complement. For the rungs at and next to the hierarchy's own mass, like the stronger
+  // level: a more accurate coarsest solve costs iterations at heavier masses. A listed rung
+  // leaves the dense default; in another explicit list it is an error.
+  const std::set<int> grid_mg_eo_rungs = dense_rung_list(
+      "HASEN_GRID_MG_COARSE2_EO_RUNGS", {}, grid_mg_listed_rungs, "HASEN_GRID_MG_RUNGS");
+  for (int k : grid_mg_eo_rungs)
+    if ((grid_mg_dense_rungs.erase(k) && std::getenv("HASEN_GRID_MG_DENSE_RUNGS")) ||
+        grid_mg_strong_rungs.count(k)) {
+      std::cerr << "HASEN_GRID_MG_COARSE2_EO_RUNGS: rung " << k
+                << " is also in HASEN_GRID_MG_DENSE_RUNGS or HASEN_GRID_MG_STRONG_RUNGS; a rung "
+                   "has one coarsest level.\n";
+      exit(1);
+    }
   auto grid_mg_bottom = [&](int k) {  // of rung k's deriv/action solves
-    return grid_mg_dense_rungs.count(k)    ? GridMGHierarchy::Bottom::Dense
+    return grid_mg_eo_rungs.count(k)       ? GridMGHierarchy::Bottom::GCREvenOdd
+           : grid_mg_dense_rungs.count(k)  ? GridMGHierarchy::Bottom::Dense
            : grid_mg_strong_rungs.count(k) ? GridMGHierarchy::Bottom::GCRStrong
                                            : GridMGHierarchy::Bottom::GCR;
   };
@@ -692,6 +711,7 @@ int main(int argc, char **argv) {
         grid_mg_chains.dense = used.count(GridMGHierarchy::Bottom::Dense) > 0;
         grid_mg_chains.gcr = used.count(GridMGHierarchy::Bottom::GCR) > 0;
         grid_mg_chains.gcr_strong = used.count(GridMGHierarchy::Bottom::GCRStrong) > 0;
+        grid_mg_chains.gcr_eo = used.count(GridMGHierarchy::Bottom::GCREvenOdd) > 0;
         grid_mg_chains.rbGridD = &RBGrid_;  // the fp64 grid of LightOps, the action operators
       }
       GridMGH = std::make_unique<GridMGHierarchy>(*LightOpsF[k0], &GridF, &RBGridF, Odd,
@@ -717,6 +737,13 @@ int main(int argc, char **argv) {
         std::cout << GridLogMessage << "[Ladder] Grid-MG stronger GCR coarsest level ("
                   << GridMGH->Params().StrongBottomString() << ") on rungs {";
         for (int k : grid_mg_strong_rungs) std::cout << " " << k;
+        std::cout << " }" << std::endl;
+      }
+      if (GridMGH->Params().coarse_eo || !grid_mg_eo_rungs.empty()) {
+        std::cout << GridLogMessage << "[Ladder] Grid-MG even-odd coarse solves: level 1 "
+                  << (GridMGH->Params().coarse_eo ? "on every solve" : "off")
+                  << ", coarsest level on rungs {";
+        for (int k : grid_mg_eo_rungs) std::cout << " " << k;
         std::cout << " }" << std::endl;
       }
     } else {
@@ -879,6 +906,7 @@ int main(int argc, char **argv) {
         ds << " ["
            << (grid_mg_dense_rungs.count(k)    ? "dense"
                : grid_mg_strong_rungs.count(k) ? "stronger GCR"
+               : grid_mg_eo_rungs.count(k)     ? "even-odd GCR"
                                                : "GCR")
            << " coarsest level]";
       if (GridMGHeatbathSolver[k])

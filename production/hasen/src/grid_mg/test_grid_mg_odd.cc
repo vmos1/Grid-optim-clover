@@ -277,6 +277,7 @@ int main(int argc, char **argv)
       chains.dense = true;
       chains.gcr = true;
       chains.gcr_strong = true;
+      chains.gcr_eo = params.coarse_eo;  // with GRID_MG_COARSE_EO=1, both levels even-odd too
       chains.rbGridD = &RBGrid_;
       GridMGHierarchy H(opF, &GridF, &RBGridF, cb, params, "test_" + cbn, chains);
       H.SetGauge(Usm);
@@ -325,7 +326,9 @@ int main(int argc, char **argv)
 
       // ---- one normal-equation solve per coarsest level through the rung solver ----
       typedef GridMGHierarchy::Bottom Bottom;
-      for (const Bottom bottom : {Bottom::Dense, Bottom::GCR, Bottom::GCRStrong}) {
+      for (const Bottom bottom :
+           {Bottom::Dense, Bottom::GCR, Bottom::GCRStrong, Bottom::GCREvenOdd}) {
+        if (!H.HasBottom(bottom)) continue;
         const std::string bn = GridMGLevels::BottomName(bottom);
         GridMGSchurSolver S(H, tol, cb, "test_" + cbn + "_" + bn, /*donor=*/bottom == Bottom::Dense,
                             bottom);
