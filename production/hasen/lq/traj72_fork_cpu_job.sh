@@ -51,9 +51,10 @@ LAUNCH=$TREE_DIR/production/hasen/lq/traj72_puregrid_lq3.sh
 BIN=${BIN:-$ROOT/installs/dev/fork-389dbb85_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 PHASE=${PHASE:-warmup}
 TAG=${TAG:-}
-RUN=${RUN:-lq3_l72_${PHASE}${TAG}}
+# Kept under another name: a RUN given at submission is exported, so the scrub below unsets it.
+RUN_NAME=${RUN:-lq3_l72_${PHASE}${TAG}}
 
-echo "=== job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}, $(date), BIN=${BIN} PHASE=${PHASE} RUN=${RUN} LAUNCH=${LAUNCH}"
+echo "=== job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}, $(date), BIN=${BIN} PHASE=${PHASE} RUN=${RUN_NAME} LAUNCH=${LAUNCH}"
 lscpu | grep -E "^(Model name|Socket|Core|NUMA node)"
 
 # The phase's settings first, then anything the submitter set (which wins).
@@ -90,7 +91,7 @@ done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|WCF_|CKPT
 
 echo "---- ${PHASE}: MPI_GEOM=${G_MPI} ${START_ENV[*]} ${CASE_ENV[*]:-} ${USER_ENV[*]:-} ($(date +%T))"
 t0=$SECONDS
-env WS="$ROOT" BIN="$BIN" RUN="$RUN" MPI_GEOM="$G_MPI" TIMEOUT_MIN="$T_MIN" \
+env WS="$ROOT" BIN="$BIN" RUN="$RUN_NAME" MPI_GEOM="$G_MPI" TIMEOUT_MIN="$T_MIN" \
   GRID_EXTRA_ARGS=--dslash-asm "${START_ENV[@]}" "${CASE_ENV[@]}" "${USER_ENV[@]}" \
   bash "$LAUNCH"
 rc=$?
