@@ -95,6 +95,7 @@ inline std::string GridMGDiagFp(const GaugeFingerprint &fp)
 struct GridMGChainOptions {
   bool dense = false;           // the exact dense coarsest level (DenseCoarseMatrix)
   bool gcr = true;              // one GCR pass at coarse2_tol on A2 + coarse2_shift
+  bool gcr_strong = false;      // the same with the coarse2_strong_* settings
   GridBase *rbGridD = nullptr;  // required
 };
 
@@ -173,7 +174,7 @@ class GridMGHierarchy {
   {
     GRID_ASSERT(cb_ == Even || cb_ == Odd);
     GRID_ASSERT(chains.rbGridD != nullptr);
-    GRID_ASSERT(chains.dense || chains.gcr);
+    GRID_ASSERT(chains.dense || chains.gcr || chains.gcr_strong);
     if (opF_.FermionRedBlackGrid() != (GridBase *)RBGridF_ || opF_.GaugeGrid() != (GridBase *)GridF_) {
       std::cout << GridLogError << Tag() << "opF was not built on the GridF/RBGridF passed in"
                 << std::endl;
@@ -204,11 +205,13 @@ class GridMGHierarchy {
               << opF_.Mass() << " | fine "
               << GridMGParams::CoordinateString(GridF_->GlobalDimensions())
               << " | Grid multigrid classes, coarsest level:"
-              << (chains.dense ? " dense" : "") << (chains.gcr ? " gcr" : "") << std::endl;
+              << (chains.dense ? " dense" : "") << (chains.gcr ? " gcr" : "")
+              << (chains.gcr_strong ? " gcr-strong" : "") << std::endl;
     // Its solve chains tally their operator applications into counts_ (the per-solve log
     // line's op_applies, GridMGSchurSolver). Its log lines carry the tag [GridMGLevels <name>].
     levels_.reset(new GridMGLevels(schurF_, GridF_, RBGridF_, chains.rbGridD, cb_, params_,
-                                   chains.dense, chains.gcr, name_, counts_));
+                                   chains.dense, chains.gcr, chains.gcr_strong, name_,
+                                   counts_));
     if (!params_.RefreshModesSet().empty())
       std::cout << GridLogMessage << Tag() << "refresh modes: " << params_.RefreshModesSet()
                 << (params_.RefreshReachable()

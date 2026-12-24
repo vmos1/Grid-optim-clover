@@ -42,6 +42,9 @@
 //                  refresh on the soft trigger and a cold rebuild at the start of every
 //                  trajectory. GRID_MG_SOFT_ACTION=rebuild GRID_MG_TRAJ_RESET=0 gives a
 //                  rebuild on the soft trigger and keeps the setup across trajectories.
+//   HASEN_GRID_MG_STRONG_RUNGS  Grid-MG rungs whose deriv/action solves use the stronger GCR
+//                  coarsest level (GRID_MG_COARSE2_STRONG_TOL, _MMAX, _NSTEP) in place of the
+//                  dense or the plain GCR one.  Unset or empty = none.
 //   HASEN_GRID_MIXED_CG_RUNGS  Ratio rungs (none in HASEN_GRID_MG_RUNGS) whose deriv and
 //                  action solves run Grid mixed-precision CG (one solver, cg_tol_drv).
 //   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS  Ratio rungs (none in HASEN_GRID_MG_HEATBATH_RUNGS)
@@ -611,11 +614,33 @@ int main(int argc, char **argv) {
       }
     return out;
   };
-  const std::set<int> grid_mg_dense_rungs = dense_rung_list(
+  std::set<int> grid_mg_dense_rungs = dense_rung_list(
       "HASEN_GRID_MG_DENSE_RUNGS", {0, 1}, grid_mg_listed_rungs, "HASEN_GRID_MG_RUNGS");
   const std::set<int> grid_mg_dense_hb_rungs =
       dense_rung_list("HASEN_GRID_MG_DENSE_HEATBATH_RUNGS", {0}, grid_mg_listed_hb_rungs,
                       "HASEN_GRID_MG_HEATBATH_RUNGS");
+  // HASEN_GRID_MG_STRONG_RUNGS=<csv>, a subset of HASEN_GRID_MG_RUNGS (unset or empty = none):
+  // the deriv/action solves of these rungs end on a second, stronger GCR coarsest level
+  // (GRID_MG_COARSE2_STRONG_*). For the lightest rung where the dense level does not fit: it
+  // saves outer iterations at the hierarchy's own mass and costs them away from it. A listed
+  // rung leaves the dense default; in an explicit HASEN_GRID_MG_DENSE_RUNGS it is an error.
+  const std::set<int> grid_mg_strong_rungs = dense_rung_list(
+      "HASEN_GRID_MG_STRONG_RUNGS", {}, grid_mg_listed_rungs, "HASEN_GRID_MG_RUNGS");
+  for (int k : grid_mg_strong_rungs)
+    if (grid_mg_dense_rungs.erase(k) && std::getenv("HASEN_GRID_MG_DENSE_RUNGS")) {
+      std::cerr << "HASEN_GRID_MG_STRONG_RUNGS: rung " << k
+                << " is also in HASEN_GRID_MG_DENSE_RUNGS; a rung has one coarsest level.\n";
+      exit(1);
+    }
+  auto grid_mg_bottom = [&](int k) {  // of rung k's deriv/action solves
+    return grid_mg_dense_rungs.count(k)    ? GridMGHierarchy::Bottom::Dense
+           : grid_mg_strong_rungs.count(k) ? GridMGHierarchy::Bottom::GCRStrong
+                                           : GridMGHierarchy::Bottom::GCR;
+  };
+  auto grid_mg_hb_bottom = [&](int k) {  // of its heatbath solve
+    return grid_mg_dense_hb_rungs.count(k) ? GridMGHierarchy::Bottom::Dense
+                                           : GridMGHierarchy::Bottom::GCR;
+  };
   // -- HASEN_GRID_MG_RUNGS: Grid multigrid rung solver ---------------------------
   // HASEN_GRID_MG_RUNGS=<csv> -- these rungs' DerivativeSolver AND ActionSolver (both solve
   //   Mpc(DenOp) at ladder[k]; one GridMGSchurSolver per rung fills both slots, at cg_tol_drv)
@@ -656,16 +681,17 @@ int main(int argc, char **argv) {
     if (!grid_mg_rungs.empty()) {
       const int k0 = *grid_mg_rungs.begin();
       grid_mg_donor = k0;
-      // The solve chains: a dense coarsest level if any Grid-MG solve asks for it, a GCR one if
-      // any does not (heatbaths counted on the rungs that survive FORCES_ONLY).
+      // The solve chains: one per coarsest level that some Grid-MG solve asks for (heatbaths
+      // counted on the rungs that survive FORCES_ONLY).
       GridMGHierarchy::ChainOptions grid_mg_chains;
       {
-        bool any_dense = false, any_gcr = false;
-        for (int k : grid_mg_rungs) (grid_mg_dense_rungs.count(k) ? any_dense : any_gcr) = true;
+        std::set<GridMGHierarchy::Bottom> used;
+        for (int k : grid_mg_rungs) used.insert(grid_mg_bottom(k));
         for (int k : grid_mg_listed_hb_rungs)
-          if (grid_mg_rungs.count(k)) (grid_mg_dense_hb_rungs.count(k) ? any_dense : any_gcr) = true;
-        grid_mg_chains.dense = any_dense;
-        grid_mg_chains.gcr = any_gcr;
+          if (grid_mg_rungs.count(k)) used.insert(grid_mg_hb_bottom(k));
+        grid_mg_chains.dense = used.count(GridMGHierarchy::Bottom::Dense) > 0;
+        grid_mg_chains.gcr = used.count(GridMGHierarchy::Bottom::GCR) > 0;
+        grid_mg_chains.gcr_strong = used.count(GridMGHierarchy::Bottom::GCRStrong) > 0;
         grid_mg_chains.rbGridD = &RBGrid_;  // the fp64 grid of LightOps, the action operators
       }
       GridMGH = std::make_unique<GridMGHierarchy>(*LightOpsF[k0], &GridF, &RBGridF, Odd,
@@ -674,8 +700,7 @@ int main(int argc, char **argv) {
                                                   grid_mg_chains);
       for (int k : grid_mg_rungs) {
         GridMGRungSolver[k] = std::make_unique<GridMGSchurSolver>(
-            *GridMGH, cg_tol_drv, Odd, "PF" + std::to_string(k), k == k0,
-            grid_mg_dense_rungs.count(k) > 0);
+            *GridMGH, cg_tol_drv, Odd, "PF" + std::to_string(k), k == k0, grid_mg_bottom(k));
       }
       std::cout << GridLogMessage << "[Ladder] Grid-MG hierarchy: donor rung " << k0
                 << " mass=" << ladder[k0] << " cb=Odd fp32, outer fp64 FGCR tol=" << cg_tol_drv
@@ -688,6 +713,12 @@ int main(int argc, char **argv) {
       for (int k : grid_mg_dense_hb_rungs) std::cout << " " << k;
       std::cout << " }" << (std::getenv("HASEN_GRID_MG_DENSE_HEATBATH_RUNGS") ? "" : " (default)")
                 << ", GCR coarsest level elsewhere" << std::endl;
+      if (!grid_mg_strong_rungs.empty()) {
+        std::cout << GridLogMessage << "[Ladder] Grid-MG stronger GCR coarsest level ("
+                  << GridMGH->Params().StrongBottomString() << ") on rungs {";
+        for (int k : grid_mg_strong_rungs) std::cout << " " << k;
+        std::cout << " }" << std::endl;
+      }
     } else {
       std::cout << GridLogMessage << "[Ladder] Grid-MG: every listed rung is skipped by "
                                      "FORCES_ONLY; no hierarchy built" << std::endl;
@@ -779,7 +810,7 @@ int main(int argc, char **argv) {
       GRID_ASSERT(GridMGH && grid_mg_rungs.count(k));
       GridMGHeatbathSolver[k] = std::make_unique<GridMGSchurSolver>(
           *GridMGH, cg_tol_act, Odd, "PF" + std::to_string(k) + " heatbath", /*donor=*/false,
-          grid_mg_dense_hb_rungs.count(k) > 0);
+          grid_mg_hb_bottom(k));
       GridMGHeatbathSolver[k]->ImportIfHierarchyStale();
     }
     // grid_reliable_cg_delta: 0 = MPCG, > 0 = reliable-update CG (HASEN_GRID_RELIABLE_CG).
@@ -845,7 +876,10 @@ int main(int argc, char **argv) {
       else
         ds << "Grid-MG shared (GCR at own mass, rung " << grid_mg_donor << "'s hierarchy)";
       if (GridMGRungSolver[k])
-        ds << " [" << (grid_mg_dense_rungs.count(k) ? "dense" : "GCR")
+        ds << " ["
+           << (grid_mg_dense_rungs.count(k)    ? "dense"
+               : grid_mg_strong_rungs.count(k) ? "stronger GCR"
+                                               : "GCR")
            << " coarsest level]";
       if (GridMGHeatbathSolver[k])
         hb << "Grid-MG shared (GCR at mass " << ladder[k+1] << ", rung " << grid_mg_donor
