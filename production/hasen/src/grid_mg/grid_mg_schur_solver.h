@@ -28,6 +28,11 @@
 // mass ladder[k+1], and the contract is the same (Vpc^dag Vpc)^-1 on Odd; the outer GCR runs on
 // that linop, so only the preconditioner is at the donor mass. Built non-donor at cg_tol_act
 // with ImportIfHierarchyStale() (below).
+//
+// GRID_MG_OUTER_FP32=1 (OuterCyclesInFP32): the GCR cycles of each solve run in fp32 on an fp32
+// operator at linop's own mass, rewritten from linop's operator at the start of every call
+// (outer_operator_fp32.h), with the residual recomputed on linop in fp64 at every restart
+// (GridMGLevels::OuterSolveF). The true-residual check and both tiers are unchanged.
 
 #pragma once
 
@@ -35,9 +40,11 @@
 
 #include "grid_mg_hierarchy.h"
 #include "mg_solvers.h"
+#include "outer_operator_fp32.h"
 #include "rung_solver_base.h"
 
 #include <cmath>
+#include <memory>
 #include <string>
 
 namespace Grid {
@@ -51,6 +58,7 @@ class GridMGSchurSolver : public RungSolverBase {
     RealD true_residual = 0;  // |linop.Op(x) - b| / |b|, fp64
     double seconds = 0.0;     // solve + residual check (+ a hard-tier rebuild and re-solve)
     bool rebuilt = false;     // the hard tier fired on this solve
+    GridMGLevels::OuterStatsF outer;  // OuterCyclesInFP32 only
   };
 
   // donor: this rung's SetGauge forwards to the hierarchy. Sharing rungs pass false: within a
@@ -90,6 +98,16 @@ class GridMGSchurSolver : public RungSolverBase {
     H_.TrackGauge();
   }
 
+  // GRID_MG_OUTER_FP32: run the outer GCR cycles in fp32 on opF, an fp32 operator with the mass
+  // of the operator this solver is called on. Its odd-odd Schur operator is rewritten from that
+  // fp64 operator by every call, so opF needs no gauge import for it; any other user of opF
+  // must import before use, as with every shared operator (outer_operator_fp32.h).
+  void OuterCyclesInFP32(GridMGHierarchy::WCF_f &opF)
+  {
+    outerF_.reset(new OuterOperatorFP32(opF, cb_));
+  }
+  const OuterOperatorFP32 *OuterOperator() const { return outerF_.get(); }
+
   void SetGauge(const LatticeGaugeField &U) override
   {
     if (H_.Params().diag_hmc) {
@@ -126,6 +144,7 @@ class GridMGSchurSolver : public RungSolverBase {
     H_.Prepare();  // the setup action due, if any (a build when none exists yet)
     ++calls_;
     if (H_.Params().diag_hmc) DiagSolve(linop, H_.Actions() != actions0);
+    if (outerF_) outerF_->CopyFrom(linop);
 
     Gamma G5(Gamma::Algebra::Gamma5);
     GridBase *grid = src.Grid();
@@ -204,7 +223,12 @@ class GridMGSchurSolver : public RungSolverBase {
     x = Zero();
     x.Checkerboard() = b.Checkerboard();
     // Grid's outer Krylov on the chain of this solver's coarsest level.
-    st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, CoarsestLevel(), name_);
+    if (outerF_) {
+      st.outer = H_.Levels().OuterSolveF(linop, outerF_->Linop(), b, x, tol_, CoarsestLevel(), name_);
+      st.iterations = st.outer.iterations;
+    } else {
+      st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, CoarsestLevel(), name_);
+    }
 
     LatticeFermion r(b.Grid());
     r.Checkerboard() = b.Checkerboard();
@@ -264,6 +288,16 @@ class GridMGSchurSolver : public RungSolverBase {
     std::string fb;
     if (H_.Params().gcr_reduce == 2)
       fb = " gcr_fallbacks " + std::to_string(H_.ReductionFallbacks());
+    // fp32 outer cycles only: the fp64 residual updates, the largest ratio of such a residual to
+    // the one its fp32 cycle ended on (1 = the operators agree), and the seconds this call's
+    // copy of the fp64 operator took (once per call, for both solves).
+    if (outerF_) {
+      std::ostringstream os;
+      os << " fp64_updates " << st.outer.fp64_updates << " fp64_over_fp32 " << st.outer.worst_ratio
+         << " op_copy_s " << outerF_->LastSeconds() << " link_writes " << outerF_->LinkWrites()
+         << (st.outer.fp64_fallback ? " FP64_FALLBACK" : "");
+      fb += os.str();
+    }
     std::cout << GridLogMessage << Tag() << "solve " << which << "/2 iters " << st.iterations
               << " true_rel_residual " << st.true_residual << " tol " << tol_ << " seconds "
               << st.seconds << " gen " << H_.Generation() << " build " << H_.Builds()
@@ -278,6 +312,7 @@ class GridMGSchurSolver : public RungSolverBase {
   std::string name_;
   bool donor_;
   bool dense_;                    // dense coarsest level (else GCR)
+  std::unique_ptr<OuterOperatorFP32> outerF_;  // GRID_MG_OUTER_FP32: null = fp64 outer cycles
   bool import_if_stale_ = false;  // heatbath mode, ImportIfHierarchyStale()
   long long calls_ = 0;
   long long stale_imports_ = 0;

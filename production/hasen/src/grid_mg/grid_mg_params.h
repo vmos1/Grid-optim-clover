@@ -114,6 +114,10 @@ struct GridMGParams {
   int outer_maxiter = 1000;  // GRID_MG_OUTER_MAXITER  restart cycles
   int outer_mmax = 6;        // GRID_MG_OUTER_MMAX
   int outer_nstep = 6;       // GRID_MG_OUTER_NSTEP
+  // GRID_MG_OUTER_FP32 (0/1): 1 = the outer GCR cycles run in fp32, on the fp32 copy of the
+  // action's operator (outer_operator_fp32.h), with the residual recomputed in fp64 at every
+  // restart: the same tolerance on the fp64 residual, rounding differs.
+  bool outer_fp32 = false;
 
   // ---- rebuild cadence (two tiers) ----
   // Soft: an Mpc solve needing >= threshold_count outer iterations marks the soft action
@@ -232,6 +236,7 @@ struct GridMGParams {
     if (stencil1_hops != 1 || stencil2_hops != 1)
       os << " | stencil L1 " << StencilName(stencil1_hops) << " L2 " << StencilName(stencil2_hops);
     if (gcr_reduce != 0) os << " | gcr_reduce " << ReduceName(gcr_reduce);
+    if (outer_fp32) os << " | outer_fp32 1";
     return os.str();
   }
 
@@ -286,7 +291,8 @@ struct GridMGParams {
       if (errno != 0 || end == v || *end != '\0') fail(name, v, "is not an integer");
       dst = (int)x;
     };
-    // The 0/1 knobs (GRID_MG_KEEP_LEVEL2, GRID_MG_TRAJ_RESET, GRID_MG_DIAG_HMC).
+    // The 0/1 knobs (GRID_MG_KEEP_LEVEL2, GRID_MG_TRAJ_RESET, GRID_MG_DIAG_HMC,
+    // GRID_MG_OUTER_FP32).
     auto get_bool = [&](const char *name, bool &dst) {
       int x = dst ? 1 : 0;
       get_int(name, x);
@@ -327,6 +333,7 @@ struct GridMGParams {
         "GRID_MG_COARSE2_TOL", "GRID_MG_COARSE2_MAXITER", "GRID_MG_COARSE2_MMAX",
         "GRID_MG_COARSE2_NSTEP",
         "GRID_MG_OUTER_MAXITER", "GRID_MG_OUTER_MMAX", "GRID_MG_OUTER_NSTEP",
+        "GRID_MG_OUTER_FP32",
         "GRID_MG_THRESHOLD_COUNT", "GRID_MG_RSD_TOL_FACTOR", "GRID_MG_SEED", "GRID_MG_VERBOSE",
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
         "GRID_MG_GCR_REDUCE", "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN",
@@ -375,6 +382,7 @@ struct GridMGParams {
     get_int("GRID_MG_OUTER_MAXITER", p.outer_maxiter);
     get_int("GRID_MG_OUTER_MMAX", p.outer_mmax);
     get_int("GRID_MG_OUTER_NSTEP", p.outer_nstep);
+    get_bool("GRID_MG_OUTER_FP32", p.outer_fp32);
     get_int("GRID_MG_THRESHOLD_COUNT", p.threshold_count);
     get_real("GRID_MG_RSD_TOL_FACTOR", p.rsd_tol_factor);
     get_int("GRID_MG_SEED", p.seed);

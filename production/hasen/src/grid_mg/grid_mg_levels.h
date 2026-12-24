@@ -17,6 +17,8 @@
 //   V-cycles                              MrhsTwoLevelMG, MrhsCoarseThreeLevelPrec
 //   Krylov (smoothers, coarse solves)     PrecGeneralisedConjugateResidualNonHermitian
 //   outer Krylov (OuterSolve)             MrhsPGCRNonHermitian
+//   the same, cycles in fp32              MrhsMixedPrecPGCRNonHermitian
+//     (OuterSolveF, GRID_MG_OUTER_FP32)
 //   fp64/fp32 seam                        MrhsMixedPrecPreconditioner
 //   coarsest level                        Bottom::Dense: DenseCoarseMatrix (exact inverse of A2)
 //                                         Bottom::GCR: one PGCR pass (coarse2_tol) on A2 + shift
@@ -51,6 +53,7 @@
 #include <Grid/Grid.h>
 #include <Grid/algorithms/multigrid/PVdagMMultiGrid.h>  // MrhsMultiGrid.h, DenseCoarseMatrix.h,
                                                          // ShiftedLinearOperator (PVdagMOperators.h)
+#include <Grid/algorithms/multigrid/MrhsMixedPrecPGCR.h>
 
 #include "grid_mg_params.h"
 #include "mg_solvers.h"  // GridMG::CountingLinearOperator, OpCounts
@@ -392,6 +395,60 @@ class GridMGLevels {
     x = vx[0];
     x.Checkerboard() = b.Checkerboard();
     return gcr.steps;
+  }
+
+  // What OuterSolveF did, for the caller's log line.
+  struct OuterStatsF {
+    int iterations = 0;          // PGCR steps, both precisions
+    int fp64_updates = 0;        // fp64 residuals after an fp32 cycle
+    RealD worst_ratio = 0.0;     // largest fp64 residual / the fp32 cycle's own (1: in step)
+    bool fp64_fallback = false;  // linopF was found not to be linop: finished in fp64
+  };
+  // OuterSolve with the restart cycles in fp32 (GRID_MG_OUTER_FP32=1): linopF is linop in fp32,
+  // preconditioned by the V-cycle itself (no seam), and linop gives the fp64 residual at every
+  // restart, which decides convergence at the same tolerance. If that residual shows linopF to
+  // be another operator (MrhsMixedPrecPGCRNonHermitian::Mismatch), the solve says so and is
+  // finished by the fp64 GCR of OuterSolve from the iterate it reached.
+  OuterStatsF OuterSolveF(LinearOperatorBase<LatticeFermionD> &linop,
+                          LinearOperatorBase<LatticeFermionF> &linopF, const LatticeFermionD &b,
+                          LatticeFermionD &x, RealD tol, Bottom bottom, const std::string &name)
+  {
+    const GridMGParams &p = params_;
+    MrhsLinearFunction<LatticeFermionD> &precD = Preconditioner(bottom);  // asserts the chain
+    Chain &c = chains_[(int)bottom];
+    OuterStatsF st;
+    std::vector<LatticeFermionD> vb(1, b), vx(1, x);
+    vx[0].Checkerboard() = b.Checkerboard();
+    {
+      MrhsMixedPrecPGCRNonHermitian<LatticeFermionD, LatticeFermionF> gcr(
+          tol, p.outer_maxiter, linop, linopF, *c.vcycleF, p.outer_mmax, p.outer_nstep, RBGridF_,
+          c.seam->_ws_d2f, c.seam->_ws_f2d);
+      gcr.Name("FouterF " + name);
+      gcr.SetZeroGuess(1);
+      {
+        MuteSolverLog mute;
+        gcr(vb, vx);
+      }
+      st.iterations = gcr.steps;
+      st.fp64_updates = gcr.ResidualUpdates;
+      st.worst_ratio = gcr.WorstRatio;
+      st.fp64_fallback = gcr.Mismatch;
+    }
+    if (st.fp64_fallback) {
+      std::cout << GridLogMessage << Tag() << name << ": after " << st.iterations
+                << " fp32 outer steps the fp64 residual is " << st.worst_ratio
+                << " times the fp32 one or did not fall: the fp32 operator is not the fp64 one "
+                << "(gauge field or mass). Finishing this solve in fp64" << std::endl;
+      MrhsPGCRNonHermitian<LatticeFermionD> gcr(tol, p.outer_maxiter, linop, precD, p.outer_mmax,
+                                                p.outer_nstep);
+      gcr.Name("Fouter " + name);
+      MuteSolverLog mute;
+      gcr(vb, vx);
+      st.iterations += gcr.steps;
+    }
+    x = vx[0];
+    x.Checkerboard() = b.Checkerboard();
+    return st;
   }
 
   // Free every level object (coarse operators, transfers, chains); the grids stay, and so does
