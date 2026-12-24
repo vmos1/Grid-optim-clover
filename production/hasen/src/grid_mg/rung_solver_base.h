@@ -18,6 +18,8 @@ namespace Grid {
 class RungSolverBase : public OperatorFunction<LatticeFermion> {
  public:
   virtual void SetGauge(const LatticeGaugeField &U) = 0;
+  // The rung drew a new pseudofermion: anything kept from a solve on the old one is void.
+  virtual void NewPseudofermion() {}
   virtual ~RungSolverBase() = default;
 };
 
