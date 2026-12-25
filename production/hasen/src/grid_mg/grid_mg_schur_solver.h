@@ -90,6 +90,11 @@ class GridMGSchurSolver : public RungSolverBase {
     H_.TrackGauge();
   }
 
+  // This solver's fine smoother keeps every step orthogonal to all the ones before it, where the
+  // hierarchy's own setting is a shorter window (GRID_MG_SMOOTHER_MMAX). A stronger smoother per
+  // operator application: it pays at masses away from the hierarchy's, and not at all far away.
+  void FullSmootherWindow() { smoother_window_ = H_.Params().smoother_nstep; }
+
   void SetGauge(const LatticeGaugeField &U) override
   {
     if (H_.Params().diag_hmc) {
@@ -203,6 +208,7 @@ class GridMGSchurSolver : public RungSolverBase {
     const double t0 = usecond();
     x = Zero();
     x.Checkerboard() = b.Checkerboard();
+    H_.Levels().SetSmootherWindow(CoarsestLevel(), smoother_window_);
     // Grid's outer Krylov on the chain of this solver's coarsest level.
     st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, CoarsestLevel(), name_);
 
@@ -264,6 +270,7 @@ class GridMGSchurSolver : public RungSolverBase {
     std::string fb;
     if (H_.Params().gcr_reduce == 2)
       fb = " gcr_fallbacks " + std::to_string(H_.ReductionFallbacks());
+    if (smoother_window_ > 0) fb += " smoother_window " + std::to_string(smoother_window_);
     std::cout << GridLogMessage << Tag() << "solve " << which << "/2 iters " << st.iterations
               << " true_rel_residual " << st.true_residual << " tol " << tol_ << " seconds "
               << st.seconds << " gen " << H_.Generation() << " build " << H_.Builds()
@@ -278,6 +285,7 @@ class GridMGSchurSolver : public RungSolverBase {
   std::string name_;
   bool donor_;
   bool dense_;                    // dense coarsest level (else GCR)
+  int smoother_window_ = 0;       // FullSmootherWindow(); 0 = the hierarchy's setting
   bool import_if_stale_ = false;  // heatbath mode, ImportIfHierarchyStale()
   long long calls_ = 0;
   long long stale_imports_ = 0;

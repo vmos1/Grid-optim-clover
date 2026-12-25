@@ -355,6 +355,16 @@ class GridMGLevels {
   }
   bool Has(Bottom b) const { return b == Bottom::Dense ? with_dense_ : with_gcr_; }
 
+  // The fine smoother's orthogonalisation window for the solves that follow on the chain of
+  // coarsest level b; 0 = the hierarchy's own (GRID_MG_SMOOTHER_MMAX). Solves of different
+  // masses share a chain, so each solve sets it.
+  void SetSmootherWindow(Bottom b, int window)
+  {
+    Chain &c = chains_[(int)b];
+    GRID_ASSERT(built_ && c.smootherF && window >= 0);
+    c.smootherF->SetWindow(window > 0 ? window : params_.smoother_mmax);
+  }
+
   // GCR steps of the chains (GRID_MG_GCR_REDUCE=fused) whose |q|^2 had to be re-measured,
   // since the last Build (which makes the solvers anew).
   uint64_t ReductionFallbacks() const

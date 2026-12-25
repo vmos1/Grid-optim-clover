@@ -68,6 +68,11 @@ public:
 
   void SetZeroGuess(int z) { ZeroGuess = z; };
 
+  // Change the orthogonalisation window (the constructor's mmax) between
+  // solves.  The history keeps the largest window used, so going back and
+  // forth allocates nothing.
+  void SetWindow(int m) { GRID_ASSERT(m>=1); mmax = m; if(Recorder) Recorder->mmax = m; };
+
   // Steps taken by the last solve.
   int  Steps(void) const { return steps; };
 
@@ -237,7 +242,7 @@ private:
   // history for flexible orthog, and the scratch fields
   ////////////////////////////////
   // History arrays are PERSISTENT across calls (allocated once per grid,
-  // re-made only if the grid or mmax changes).  The per-call form
+  // re-made only if the grid changes or mmax grows).  The per-call form
   // std::vector<Field>(mmax,grid) built a temporary and copy-constructed it
   // mmax times on every restart cycle, a large cost per smoother call.
   // Safe: every entry is written before it is read within a cycle
@@ -247,7 +252,7 @@ private:
   // reference taken in operator() stays valid across GCRnStep.
   void EnsureWork(GridBase *grid)
   {
-    if ( hist_grid != grid || (int)q.size() != mmax || (int)work.size() != 3 ) {
+    if ( hist_grid != grid || (int)q.size() < mmax || (int)work.size() != 3 ) {
       q.clear(); p.clear(); work.clear();
       q.reserve(mmax); p.reserve(mmax); work.reserve(3);
       for(int i=0;i<mmax;i++){ q.emplace_back(grid); p.emplace_back(grid); }

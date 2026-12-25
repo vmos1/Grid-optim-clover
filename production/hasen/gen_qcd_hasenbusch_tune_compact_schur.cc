@@ -42,6 +42,8 @@
 //                  refresh on the soft trigger and a cold rebuild at the start of every
 //                  trajectory. GRID_MG_SOFT_ACTION=rebuild GRID_MG_TRAJ_RESET=0 gives a
 //                  rebuild on the soft trigger and keeps the setup across trajectories.
+//   HASEN_GRID_MG_SMOOTHER_FULL_RUNGS  Grid-MG rungs whose deriv/action solves orthogonalise
+//                  every fine smoother step against all before it.  Unset or empty = none.
 //   HASEN_GRID_MIXED_CG_RUNGS  Ratio rungs (none in HASEN_GRID_MG_RUNGS) whose deriv and
 //                  action solves run Grid mixed-precision CG (one solver, cg_tol_drv).
 //   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS  Ratio rungs (none in HASEN_GRID_MG_HEATBATH_RUNGS)
@@ -616,6 +618,13 @@ int main(int argc, char **argv) {
   const std::set<int> grid_mg_dense_hb_rungs =
       dense_rung_list("HASEN_GRID_MG_DENSE_HEATBATH_RUNGS", {0}, grid_mg_listed_hb_rungs,
                       "HASEN_GRID_MG_HEATBATH_RUNGS");
+  // HASEN_GRID_MG_SMOOTHER_FULL_RUNGS=<csv>, a subset of HASEN_GRID_MG_RUNGS (unset or empty =
+  // none): in the deriv/action solves of these rungs every fine smoother step is orthogonal to
+  // all the ones before it (GridMGSchurSolver::FullSmootherWindow). For the rungs between the
+  // hierarchy's own mass and masses far from it. Their heatbaths, at the next mass, keep the
+  // hierarchy's setting.
+  const std::set<int> grid_mg_full_smoother_rungs = dense_rung_list(
+      "HASEN_GRID_MG_SMOOTHER_FULL_RUNGS", {}, grid_mg_listed_rungs, "HASEN_GRID_MG_RUNGS");
   // -- HASEN_GRID_MG_RUNGS: Grid multigrid rung solver ---------------------------
   // HASEN_GRID_MG_RUNGS=<csv> -- these rungs' DerivativeSolver AND ActionSolver (both solve
   //   Mpc(DenOp) at ladder[k]; one GridMGSchurSolver per rung fills both slots, at cg_tol_drv)
@@ -676,6 +685,7 @@ int main(int argc, char **argv) {
         GridMGRungSolver[k] = std::make_unique<GridMGSchurSolver>(
             *GridMGH, cg_tol_drv, Odd, "PF" + std::to_string(k), k == k0,
             grid_mg_dense_rungs.count(k) > 0);
+        if (grid_mg_full_smoother_rungs.count(k)) GridMGRungSolver[k]->FullSmootherWindow();
       }
       std::cout << GridLogMessage << "[Ladder] Grid-MG hierarchy: donor rung " << k0
                 << " mass=" << ladder[k0] << " cb=Odd fp32, outer fp64 FGCR tol=" << cg_tol_drv
@@ -688,6 +698,13 @@ int main(int argc, char **argv) {
       for (int k : grid_mg_dense_hb_rungs) std::cout << " " << k;
       std::cout << " }" << (std::getenv("HASEN_GRID_MG_DENSE_HEATBATH_RUNGS") ? "" : " (default)")
                 << ", GCR coarsest level elsewhere" << std::endl;
+      if (!grid_mg_full_smoother_rungs.empty()) {
+        std::cout << GridLogMessage << "[Ladder] Grid-MG fine smoother: "
+                  << GridMGH->Params().smoother_nstep
+                  << " steps, each orthogonal to all before it, on rungs {";
+        for (int k : grid_mg_full_smoother_rungs) std::cout << " " << k;
+        std::cout << " }" << std::endl;
+      }
     } else {
       std::cout << GridLogMessage << "[Ladder] Grid-MG: every listed rung is skipped by "
                                      "FORCES_ONLY; no hierarchy built" << std::endl;
