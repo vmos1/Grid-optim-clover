@@ -386,6 +386,7 @@ class GridMGLevels {
         exported.emplace_back(RBGridF_);
         exported.back().Checkerboard() = cb_;
       }
+      P1_->SetHalfBasis(false);
       P1_->ExportFineGridVectors(exported, P1_->BLAS_V);
       basis = &exported;
     }
@@ -632,7 +633,10 @@ class GridMGLevels {
       v.emplace_back(RBGridF_);
       v.back().Checkerboard() = cb_;
     }
+    const bool half = P1_->HalfBasis;
+    P1_->SetHalfBasis(false);
     P1_->ExportFineGridVectors(v, P1_->BLAS_V);
+    P1_->SetHalfBasis(half);
     return v;
   }
   // max over vecs of |v - P P^dag v| / |v| through the level-1 transfer the solves use: how far
@@ -776,6 +780,7 @@ class GridMGLevels {
     L1_->CoarsenOperator(schurF_, sub, Coarse1_.get(), kL1CoarsenBatch, *P1_);
     sub.clear();
     P1_->ReleaseScratch();
+    if (params_.half_basis) P1_->SetHalfBasis(true);  // the coarsening was its last fp32 use
   }
   // Level-2 near-null vectors: GCR inverse iteration on A1 + coarse_shift. As
   // GridMG::create_subspace_gcr (zero guess), on Grid's PGCR. The level-1 operator

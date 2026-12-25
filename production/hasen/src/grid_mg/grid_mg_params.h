@@ -61,6 +61,10 @@ struct GridMGParams {
   //      PrecGeneralisedConjugateResidualNonHermitian's ReductionMode. The null-vector
   //      generators and the fp64 outer solve are not affected.
   int gcr_reduce = 0;
+  // The level-1 basis in 16-bit storage after each coarsening (MultiRHSBlockProject::SetHalfBasis):
+  // half the memory and memory traffic of the fine-to-coarse transfers. The preconditioner's
+  // arithmetic changes, so solves converge to the same tolerance along different iterates.
+  bool half_basis = false;  // GRID_MG_HALF_BASIS  0 (default) | 1
   // The level-1 solve, its smoother and its cycle on the even-odd Schur complement of the level-1
   // operator (EvenOddCoarseOperator), for every solve; same tolerances and step counts. Needs the
   // nearest-neighbour level-1 stencil and even global level-1 extents. The coarsest level's
@@ -263,6 +267,7 @@ struct GridMGParams {
     if (coarse2_ca) os << " | coarse2_ca 1";
     if (outer_fp32) os << " | outer_fp32 1";
     if (coarse_eo) os << " | coarse_eo 1";
+    if (half_basis) os << " | half_basis 1";
     const GridMGParams d;
     if (coarse2_strong_tol != d.coarse2_strong_tol || coarse2_strong_mmax != d.coarse2_strong_mmax ||
         coarse2_strong_nstep != d.coarse2_strong_nstep)
@@ -378,7 +383,8 @@ struct GridMGParams {
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
         "GRID_MG_GCR_REDUCE", "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN",
         "GRID_MG_REFRESH_ROUNDS", "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2",
-        "GRID_MG_TRAJ_RESET", "GRID_MG_COARSE_HALF", "GRID_MG_COARSE2_CA", "GRID_MG_COARSE_EO"};
+        "GRID_MG_TRAJ_RESET", "GRID_MG_HALF_BASIS", "GRID_MG_COARSE_HALF", "GRID_MG_COARSE2_CA",
+        "GRID_MG_COARSE_EO"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -464,6 +470,7 @@ struct GridMGParams {
     get_bool("GRID_MG_TRAJ_RESET", p.traj_reset);
     get_bool("GRID_MG_COARSE_HALF", p.coarse_half);
     get_bool("GRID_MG_COARSE_EO", p.coarse_eo);
+    get_bool("GRID_MG_HALF_BASIS", p.half_basis);
 
     // Sanity: values that would hang or silently misbehave.
     auto positive = [&](const char *name, long x) {
