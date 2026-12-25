@@ -693,6 +693,9 @@ public:
 #endif
   }
 
+  // The two modes of the kernels below, named by their callers in every build.
+  enum { HopThenMooee = 0, MooeeMinusHop = 1 };
+
 #if defined(GRID_CUDA) || defined(GRID_HIP)
   ////////////////////////////////////////////////////////////////////
   // Hopping term with the clover term applied before the result is written.
@@ -705,7 +708,6 @@ public:
   // that of WilsonKernels::GenericDhopSiteInt / Ext (and Dag) and the clover
   // product that of MooeeKernel_gpu, so the result is that of the separate calls.
   ////////////////////////////////////////////////////////////////////
-  enum { HopThenMooee = 0, MooeeMinusHop = 1 };
 
   // res = (clover block of site sU) in_t
   template<class CalcSpinor, class DiagonalView, class TriangleView>
