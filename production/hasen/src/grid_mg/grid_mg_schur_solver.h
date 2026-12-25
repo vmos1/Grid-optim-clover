@@ -14,7 +14,7 @@
 //
 // Each Mpc solve is a FRESH fp64 MrhsPGCRNonHermitian (Grid's class) on the action's own linop
 // from a zero guess, preconditioned by the shared GridMGHierarchy's fp32 chain on the dense, GCR
-// or stronger GCR coarsest level, as this solver was built (GridMGLevels::OuterSolve). Correctness
+// or even-odd GCR coarsest level, as this solver was built (GridMGLevels::OuterSolve). Correctness
 // therefore never depends on the hierarchy's age: the multigrid only preconditions. After each
 // solve one extra linop.Op gives the true relative residual |Mpc x - b| / |b|, which is logged
 // and drives the two rebuild tiers:

@@ -22,7 +22,6 @@
 //   fp64/fp32 seam                        MrhsMixedPrecPreconditioner
 //   coarsest level                        Bottom::Dense: DenseCoarseMatrix (exact inverse of A2)
 //                                         Bottom::GCR: one PGCR pass (coarse2_tol) on A2 + shift
-//                                         Bottom::GCRStrong: the same with coarse2_strong_*
 //                                         Bottom::GCREvenOdd: GCR's settings on the even-odd
 //                                         Schur complement of A2 + coarse2_shift
 //
@@ -146,13 +145,10 @@ class GridMGLevels {
   typedef EvenOddCoarseSolve<EvenOdd1, CoarseVector1> EvenOddSolve1;
   typedef EvenOddCoarseSolve<EvenOdd2, CoarseVector2> EvenOddSolve2;
 
-  enum class Bottom { Dense = 0, GCR = 1, GCRStrong = 2, GCREvenOdd = 3 };
+  enum class Bottom { Dense = 0, GCR = 1, GCREvenOdd = 2 };
   static const char *BottomName(Bottom b)
   {
-    return b == Bottom::Dense       ? "dense"
-           : b == Bottom::GCR       ? "gcr"
-           : b == Bottom::GCRStrong ? "gcr-strong"
-                                    : "gcr-eo";
+    return b == Bottom::Dense ? "dense" : b == Bottom::GCR ? "gcr" : "gcr-eo";
   }
 
   struct BuildTimes {
@@ -163,23 +159,22 @@ class GridMGLevels {
   // schurF: the fp32 Schur operator at the donor mass (its gauge field imported by the caller);
   //   any LinearOperatorBase on the fp32 red-black grid (Op = Mpc).
   // RBGridF / RBGridD: the fp32 and fp64 red-black fine grids (the seam converts between them).
-  // with_dense / with_gcr / with_gcr_strong / with_gcr_eo: which coarsest-level chains to build
-  //   (at least one).
+  // with_dense / with_gcr / with_gcr_eo: which coarsest-level chains to build (at least one).
   // counts: the operator-application tallies the solve chains write (the HMC's per-solve log
   //   line), owned by the caller and outliving this object: fine = Mpc applications of the
   //   V-cycle and fine smoother, coarse = level-1 applications of the level-1 solve, its
   //   smoother and the level-2 cycle.
   GridMGLevels(LinearOperatorBase<LatticeFermionF> &schurF, GridBase *GridF,
                GridBase *RBGridF, GridBase *RBGridD, int cb, const GridMGParams &params,
-               bool with_dense, bool with_gcr, bool with_gcr_strong, bool with_gcr_eo,
-               std::string name, GridMG::OpCounts &counts)
+               bool with_dense, bool with_gcr, bool with_gcr_eo, std::string name,
+               GridMG::OpCounts &counts)
       : schurF_(schurF), GridF_(GridF), RBGridF_(RBGridF), RBGridD_(RBGridD), cb_(cb),
         params_(params), with_dense_(with_dense), with_gcr_(with_gcr),
-        with_gcr_strong_(with_gcr_strong), with_gcr_eo_(with_gcr_eo), name_(std::move(name)),
+        with_gcr_eo_(with_gcr_eo), name_(std::move(name)),
         counts_(&counts), countedSchurF_(schurF, counts_->fine)
   {
     GRID_ASSERT(cb_ == Even || cb_ == Odd);
-    GRID_ASSERT(with_dense_ || with_gcr_ || with_gcr_strong_ || with_gcr_eo_);
+    GRID_ASSERT(with_dense_ || with_gcr_ || with_gcr_eo_);
     const Coordinate fine = GridF_->GlobalDimensions();
     const Coordinate procs = GridF_->_processors;
     GRID_ASSERT(fine.size() == 4);
@@ -215,8 +210,7 @@ class GridMGLevels {
               << geom1_->npoint << ", nbasis " << kNb1 << ") level-2 "
               << GridMGParams::CoordinateString(c2) << " (npoint " << geom2_->npoint
               << ", nbasis " << kNb2 << ") | bottoms" << (with_dense_ ? " dense" : "")
-              << (with_gcr_ ? " gcr" : "") << (with_gcr_strong_ ? " gcr-strong" : "")
-              << (with_gcr_eo_ ? " gcr-eo" : "") << std::endl;
+              << (with_gcr_ ? " gcr" : "") << (with_gcr_eo_ ? " gcr-eo" : "") << std::endl;
   }
 
   ~GridMGLevels() { DestroyLevels(); }
@@ -297,15 +291,6 @@ class GridMGLevels {
         caBottom_->SetTolerance(p.coarse2_tol);
       }
     }
-    if (with_gcr_strong_) {
-      gcrStrongBottom_.reset(new PGCR2(p.coarse2_strong_tol, p.coarse2_maxiter, *shifted2_,
-                                       trivial2_, p.coarse2_strong_mmax, p.coarse2_strong_nstep));
-      gcrStrongBottom_->Level(5);
-      gcrStrongBottom_->Name("CbottomStrong");
-      gcrStrongBottom_->SetZeroGuess(1);
-      gcrStrongBottom_->SetReductionMode(p.gcr_reduce);
-    }
-
     if (with_gcr_eo_) {
       eo2_.reset(new EvenOdd2(Coarse2_.get(), C2One_.get(), nullptr));
       gcrEvenOdd_.reset(new PGCR2(p.coarse2_tol, p.coarse2_maxiter, *eo2_, trivial2_,
@@ -334,8 +319,7 @@ class GridMGLevels {
       if (caBottom_) MakeChain(chains_[1], *caBottom_);
       else MakeChain(chains_[1], *gcrBottom_);
     }
-    if (with_gcr_strong_) MakeChain(chains_[2], *gcrStrongBottom_);
-    if (with_gcr_eo_) MakeChain(chains_[3], *eoBottom_);
+    if (with_gcr_eo_) MakeChain(chains_[2], *eoBottom_);
     const double t5 = Sync();
     MemLogStep("chains");
 
@@ -435,10 +419,7 @@ class GridMGLevels {
   }
   bool Has(Bottom b) const
   {
-    return b == Bottom::Dense       ? with_dense_
-           : b == Bottom::GCR       ? with_gcr_
-           : b == Bottom::GCRStrong ? with_gcr_strong_
-                                    : with_gcr_eo_;
+    return b == Bottom::Dense ? with_dense_ : b == Bottom::GCR ? with_gcr_ : with_gcr_eo_;
   }
 
   // The fine smoother's orthogonalisation window for the solves that follow on the chain of
@@ -456,7 +437,6 @@ class GridMGLevels {
   uint64_t ReductionFallbacks() const
   {
     uint64_t n = gcrBottom_ ? gcrBottom_->ReductionFallbacks() : 0;
-    if (gcrStrongBottom_) n += gcrStrongBottom_->ReductionFallbacks();
     if (gcrEvenOdd_) n += gcrEvenOdd_->ReductionFallbacks();
     for (const Chain &c : chains_) {
       if (c.smootherF) n += c.smootherF->ReductionFallbacks();
@@ -932,7 +912,6 @@ class GridMGLevels {
     // BlockCyclicCommsBuffers for the same reason). It holds no reference to a level object
     // (Import takes the operator by reference and keeps nothing of it), and is freed with the
     // hierarchy (member order: before the grids).
-    chains_[3].reset();
     chains_[2].reset();
     chains_[1].reset();
     chains_[0].reset();
@@ -943,7 +922,6 @@ class GridMGLevels {
     gcrEvenOdd_.reset();
     eo2_.reset();
     eo1_.reset();
-    gcrStrongBottom_.reset();
     gcrBottom_.reset();
     denseSolve_.reset();
     shifted2_.reset();
@@ -983,7 +961,7 @@ class GridMGLevels {
   GridBase *RBGridD_;
   int cb_;
   GridMGParams params_;
-  bool with_dense_, with_gcr_, with_gcr_strong_, with_gcr_eo_;
+  bool with_dense_, with_gcr_, with_gcr_eo_;
   std::string name_;
   GridMG::OpCounts *counts_;  // the caller's; initialised before countedSchurF_ (declaration order)
   GridMG::CountingLinearOperator<LatticeFermionF> countedSchurF_;
@@ -1008,7 +986,7 @@ class GridMGLevels {
   std::unique_ptr<ShiftedLinearOperator<CoarseVector2>> shifted2_;
   std::unique_ptr<DenseBottom> dense_;
   std::unique_ptr<MrhsDenseCCSolve<DenseBottom, CoarseVector2>> denseSolve_;
-  std::unique_ptr<PGCR2> gcrBottom_, gcrStrongBottom_;
+  std::unique_ptr<PGCR2> gcrBottom_;
   std::unique_ptr<CAGCR2> caBottom_;  // GRID_MG_COARSE2_CA, replaces gcrBottom_ in the chain
   std::unique_ptr<ShiftedLinearOperator<LatticeFermionF>> shiftedSchurF_;
   std::unique_ptr<EvenOdd1> eo1_;           // GRID_MG_COARSE_EO
@@ -1016,7 +994,7 @@ class GridMGLevels {
   std::unique_ptr<PGCR2> gcrEvenOdd_;       // on eo2_
   std::unique_ptr<CAGCR2> caEvenOdd_;       // on eo2_, with GRID_MG_COARSE2_CA
   std::unique_ptr<EvenOddSolve2> eoBottom_; // around gcrEvenOdd_ or caEvenOdd_
-  Chain chains_[4];  // [Dense, GCR, GCRStrong, GCREvenOdd]
+  Chain chains_[3];  // [Dense, GCR, GCREvenOdd]
   // GRID_MG_KEEP_LEVEL2: the raw level-2 vectors of the last build or regeneration (empty when
   // off), re-coarsened by Recoarsen(..., keep_level2 = true). 32 vectors on the level-1 grid.
   std::vector<CoarseVector1> psi_kept_;
