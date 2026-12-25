@@ -876,6 +876,70 @@ struct ViewPack {
   void set(int j,const View &view){ memcpy(raw+j*sizeof(View),&view,sizeof(View)); }
 };
 
+/////////////////////////////////////////////////////////////////////////////
+// innerProductDLane(l,r,lane): one SIMD lane of innerProductD(l,r), read straight
+// from the vector objects' memory, so that a kernel can run one thread per lane of
+// the double precision result instead of one thread per vector site.  A single
+// precision vector holds two double precision vectors' worth of lanes; both
+// contribute to a lane of the result, in innerProductD's order of operations.
+/////////////////////////////////////////////////////////////////////////////
+template<class vsimd,IfSimd<vsimd> = 0> accelerator_inline
+auto innerProductDLane(const vsimd &l,const vsimd &r,int lane)
+  -> typename decltype(innerProductD(l,r))::scalar_type
+{
+  typedef decltype(innerProductD(l,r)) vsimdD;
+  typedef typename vsimd::scalar_type  S;
+  typedef typename vsimdD::scalar_type D;
+  constexpr int lanesD = vsimdD::Nsimd();
+  const S *lp = (const S *)&l;
+  const S *rp = (const S *)&r;
+  D ret = innerProduct(D(lp[lane]),D(rp[lane]));
+  for(int o=lane+lanesD;o<vsimd::Nsimd();o+=lanesD) ret = ret + innerProduct(D(lp[o]),D(rp[o]));
+  return ret;
+}
+template<class l,class r> accelerator_inline
+auto innerProductDLane(const iScalar<l> &lhs,const iScalar<r> &rhs,int lane)
+  -> iScalar<decltype(innerProductDLane(lhs._internal,rhs._internal,lane))>
+{
+  iScalar<decltype(innerProductDLane(lhs._internal,rhs._internal,lane))> ret;
+  ret._internal = innerProductDLane(lhs._internal,rhs._internal,lane);
+  return ret;
+}
+template<class l,class r,int N> accelerator_inline
+auto innerProductDLane(const iVector<l,N> &lhs,const iVector<r,N> &rhs,int lane)
+  -> iScalar<decltype(innerProductDLane(lhs._internal[0],rhs._internal[0],lane))>
+{
+  iScalar<decltype(innerProductDLane(lhs._internal[0],rhs._internal[0],lane))> ret;
+  zeroit(ret);
+  for(int c1=0;c1<N;c1++) ret._internal += innerProductDLane(lhs._internal[c1],rhs._internal[c1],lane);
+  return ret;
+}
+template<class l,class r,int N> accelerator_inline
+auto innerProductDLane(const iMatrix<l,N> &lhs,const iMatrix<r,N> &rhs,int lane)
+  -> iScalar<decltype(innerProductDLane(lhs._internal[0][0],rhs._internal[0][0],lane))>
+{
+  iScalar<decltype(innerProductDLane(lhs._internal[0][0],rhs._internal[0][0],lane))> ret;
+  zeroit(ret);
+  for(int c1=0;c1<N;c1++)
+  for(int c2=0;c2<N;c2++)
+    ret._internal += innerProductDLane(lhs._internal[c1][c2],rhs._internal[c1][c2],lane);
+  return ret;
+}
+
+// GRID_INNER_PRODUCT_LANES=1: rankInnerProductMulti of single precision fields runs one
+// thread per lane on an accelerator.  Off by default; the sums are the same either way.
+// Assignable, so a test can compare the two kernels.
+inline bool &InnerProductLanes(void)
+{
+  static bool on = [](){
+    const char *v = getenv("GRID_INNER_PRODUCT_LANES");
+    bool set = v && atoi(v)==1;
+    if ( set ) std::cout << GridLogMessage << "GRID_INNER_PRODUCT_LANES=1: batched inner products run one thread per SIMD lane" << std::endl;
+    return set;
+  }();
+  return on;
+}
+
 template<int B,class vobj>
 void rankInnerProductMultiChunk(ComplexD *out,int m,
 				const std::vector<const Lattice<vobj>*> &left,
@@ -902,6 +966,22 @@ void rankInnerProductMultiChunk(ComplexD *out,int m,
   batch_t *partial_v = ReductionScratch<batch_t>(ReductionScratchSites,sites);
   {
     autoView(right_v,right,AcceleratorRead);
+#ifdef GRID_ACCELERATED
+    // Single precision only: there a thread per site promotes and sums a whole vector
+    // by itself.  In double precision a thread per site is the faster kernel.
+    if ( InnerProductLanes() && vobj::Nsimd() > batch_t::Nsimd() ) {
+      const int lanes = batch_t::Nsimd();
+      accelerator_forNB(ss,sites,lanes,{
+	const int lane = acceleratorSIMTlane(lanes);
+	typename batch_t::scalar_object acc;
+	for(int j=0;j<B;j++){
+	  if ( j<m ) acc._internal[j] = innerProductDLane(pack.v(j)[ss],right_v[ss],lane);
+	  else       zeroit(acc._internal[j]);
+	}
+	insertLane(lane,partial_v[ss],acc);
+      });
+    } else
+#endif
     accelerator_forNB(ss,sites,1,{
 	auto r = right_v[ss];
 	batch_t acc;

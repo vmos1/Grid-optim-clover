@@ -268,6 +268,7 @@ struct GridMGTrajResetObserver : public HmcObservable<LatticeGaugeField> {
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv) {
   Grid_init(&argc, &argv);
+  InnerProductLanes();  // reads GRID_INNER_PRODUCT_LANES here: its log line is muted inside a solver
 
   // -- Grid setup ------------------------------------------------------------
   Coordinate latt = lattice_size();
