@@ -58,6 +58,11 @@
 //   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS  Ratio rungs (none in HASEN_GRID_MG_HEATBATH_RUNGS)
 //                  whose heatbath runs Grid mixed-precision CG (cg_tol_act).  All three:
 //                  unset = the plain Grid CG route, byte-identical.
+//   HASEN_GRID_REUSE_SOLUTION  1 = a rung in one of the lists above keeps its last deriv/action
+//                  solution and returns it when the same solve is asked for again: the first
+//                  force after the initial action, the final action after the last force
+//                  (src/grid_mg/last_solution_rung_solver.h).  Unset, empty or 0 = every
+//                  solve is done; other values exit(1).
 //   HASEN_GRID_FUSED_CLOVER_FORCE  1 = fused clover force (hasen/fused_clover_force.h): the
 //                  ratio rungs, the tail and the strange MP RHMC accumulate their MooDeriv/MeeDeriv
 //                  outer products and run ONE clover-derivative pass per force call.  Unset,
@@ -113,6 +118,7 @@
 #include "grid_mg/grid_mg_schur_solver.h"
 #include "grid_mg/mixed_cg_rung_solver.h"
 #include "grid_mg/ratio_action_rung_solver.h"
+#include "grid_mg/last_solution_rung_solver.h"
 // MD reversibility test (HASEN_GRID_REVERSIBILITY, validation runs): header-only, src/.  Unset =
 // plain HybridMonteCarlo::evolve; see the HMC block at the end of main.
 #include "hmc_reversibility.h"
@@ -561,6 +567,9 @@ int main(int argc, char **argv) {
   std::vector<std::unique_ptr<GridMGSchurSolver>> GridMGHeatbathSolver(n_pf);
   std::vector<std::unique_ptr<MixedPrecCGRungSolver>> GridMixedRungSolver(n_pf);
   std::vector<std::unique_ptr<MixedPrecCGRungSolver>> GridMixedHeatbathSolver(n_pf);
+  // HASEN_GRID_REUSE_SOLUTION=1: around each deriv/S rung solver, returns the last solution
+  // when the same solve is asked for again; empty when off.
+  std::vector<std::unique_ptr<LastSolutionRungSolver>> LastSolution(n_pf);
   std::vector<std::unique_ptr<Action<LatticeGaugeField>>> RatioPF;
   // Strict parse of every rung list (the HASEN_GRID_* solver routes, HASEN_STRANGE_RUNGS,
   // FORCES_SKIP_RUNGS): comma-separated ratio-rung indices 0 <= k < n_pf, the tail is not a
@@ -901,6 +910,13 @@ int main(int argc, char **argv) {
           *LightOps[k + 1], *LightOpsF[k + 1], &RBGridF, cg_tol_act, cg_max, 50,
           "PF" + std::to_string(k) + " heatbath", grid_reliable_cg_delta);
   }
+  // HASEN_GRID_REUSE_SOLUTION=1: a rung with one solver for deriv and S does not repeat a solve
+  // it has just done (last_solution_rung_solver.h). Unset, empty or 0 = off.
+  const bool reuse_solution = HasenHMC::detail::env_switch("HASEN_GRID_REUSE_SOLUTION");
+  if (reuse_solution)
+    std::cout << GridLogMessage << "[Ladder] HASEN_GRID_REUSE_SOLUTION=1: rungs with one solver "
+                 "for deriv and S keep their last solution and reuse it for a repeated solve"
+              << std::endl;
   for (int k = 0; k < n_pf; ++k) {
     // Rung solver routes (HASEN_GRID_MG_*, HASEN_GRID_MIXED_CG_*): all null when unset.
     RungSolverBase *ds_rung =
@@ -913,6 +929,11 @@ int main(int argc, char **argv) {
     OperatorFunction<LatticeFermion> &hb_solver =
         hb_rung ? static_cast<OperatorFunction<LatticeFermion> &>(*hb_rung)
                 : static_cast<OperatorFunction<LatticeFermion> &>(CG_action);
+    if (ds_rung && reuse_solution) {
+      LastSolution[k] =
+          std::make_unique<LastSolutionRungSolver>(*ds_rung, "PF" + std::to_string(k));
+      ds_rung = LastSolution[k].get();
+    }
     if (ds_rung) {
       // HASEN_GRID_MG_RUNGS / HASEN_GRID_MIXED_CG_RUNGS: one rung solver for deriv + S
       // (Mpc(DenOp)); heatbath = the Grid heatbath rung solver if listed, else plain CG_action.
