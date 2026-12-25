@@ -59,6 +59,7 @@ class GridMGSchurSolver : public RungSolverBase {
     RealD true_residual = 0;  // |linop.Op(x) - b| / |b|, fp64
     double seconds = 0.0;     // solve + residual check (+ a hard-tier rebuild and re-solve)
     bool rebuilt = false;     // the hard tier fired on this solve
+    int smoother_window = 0;  // the fine smoother's orthogonalisation window
     GridMGLevels::OuterStatsF outer;  // OuterCyclesInFP32 only
   };
 
@@ -107,6 +108,21 @@ class GridMGSchurSolver : public RungSolverBase {
     outerF_.reset(new OuterOperatorFP32(opF, cb_));
   }
   const OuterOperatorFP32 *OuterOperator() const { return outerF_.get(); }
+
+  // This solver's fine smoother keeps every step orthogonal to all the ones before it, where the
+  // hierarchy's own setting is a shorter window (GRID_MG_SMOOTHER_MMAX). A stronger smoother per
+  // operator application: it pays at masses away from the hierarchy's, and not at all far away.
+  // It also needs a setup that fits the gauge field. As the field moves on, its iteration count
+  // rises faster than the short window's and overtakes it. So with growth > 0, a solve that takes
+  // more than growth times the iterations of the first solve after a setup action (a build,
+  // refresh or recoarsen) is the last one with the full window until the next action. growth = 0
+  // keeps the full window throughout.
+  void FullSmootherWindow(RealD growth)
+  {
+    GRID_ASSERT(growth == 0.0 || growth >= 1.0);
+    smoother_window_ = H_.Params().smoother_nstep;
+    smoother_growth_ = growth;
+  }
 
   void SetGauge(const LatticeGaugeField &U) override
   {
@@ -210,6 +226,26 @@ class GridMGSchurSolver : public RungSolverBase {
                 << " lowdefect " << nn[3] << std::endl;
   }
 
+  // FullSmootherWindow(growth): the window of the next solve, 0 = the hierarchy's setting. A setup
+  // action since the last solve starts afresh.
+  int NextSmootherWindow()
+  {
+    if (smoother_window_ == 0) return 0;
+    if (H_.Actions() != smoother_action_) {
+      smoother_action_ = H_.Actions();
+      fresh_iterations_ = 0;
+      smoother_aged_ = false;
+    }
+    return smoother_aged_ ? 0 : smoother_window_;
+  }
+  // After a solve with the full window: has the iteration count outgrown the fresh one?
+  void NoteSmootherIterations(int iterations)
+  {
+    if (fresh_iterations_ == 0) fresh_iterations_ = iterations;
+    else if (smoother_growth_ > 0.0 && iterations > smoother_growth_ * fresh_iterations_)
+      smoother_aged_ = true;
+  }
+
   // One Mpc solve from a zero guess with its true-residual check. No tier logic.
   SolveStats SolveOnce(LinearOperatorBase<LatticeFermion> &linop, const LatticeFermion &b,
                        LatticeFermion &x, RealD bnorm2)
@@ -218,6 +254,9 @@ class GridMGSchurSolver : public RungSolverBase {
     const double t0 = usecond();
     x = Zero();
     x.Checkerboard() = b.Checkerboard();
+    const int window = NextSmootherWindow();
+    st.smoother_window = window > 0 ? window : H_.Params().smoother_mmax;
+    H_.Levels().SetSmootherWindow(bottom_, window);
     // Grid's outer Krylov on the chain of this solver's coarsest level.
     if (outerF_) {
       st.outer = H_.Levels().OuterSolveF(linop, outerF_->Linop(), b, x, tol_, bottom_, name_);
@@ -225,6 +264,7 @@ class GridMGSchurSolver : public RungSolverBase {
     } else {
       st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, bottom_, name_);
     }
+    if (window > 0) NoteSmootherIterations(st.iterations);
 
     LatticeFermion r(b.Grid());
     r.Checkerboard() = b.Checkerboard();
@@ -284,6 +324,7 @@ class GridMGSchurSolver : public RungSolverBase {
     std::string fb;
     if (H_.Params().gcr_reduce == 2)
       fb = " gcr_fallbacks " + std::to_string(H_.ReductionFallbacks());
+    if (smoother_window_ > 0) fb += " smoother_window " + std::to_string(st.smoother_window);
     // fp32 outer cycles only: the fp64 residual updates, the largest ratio of such a residual to
     // the one its fp32 cycle ended on (1 = the operators agree), and the seconds this call's
     // copy of the fp64 operator took (once per call, for both solves).
@@ -308,6 +349,11 @@ class GridMGSchurSolver : public RungSolverBase {
   std::string name_;
   bool donor_;
   Bottom bottom_;                 // the coarsest level of this solver's chain
+  int smoother_window_ = 0;       // FullSmootherWindow(); 0 = the hierarchy's setting
+  RealD smoother_growth_ = 0.0;   // its growth
+  int smoother_action_ = -1;      // the hierarchy's action count that these two belong to:
+  int fresh_iterations_ = 0;      //   iterations of the first full-window solve, 0 = none yet
+  bool smoother_aged_ = false;    //   a later one took more than growth times as many
   std::unique_ptr<OuterOperatorFP32> outerF_;  // GRID_MG_OUTER_FP32: null = fp64 outer cycles
   bool import_if_stale_ = false;  // heatbath mode, ImportIfHierarchyStale()
   long long calls_ = 0;

@@ -48,6 +48,11 @@
 //   HASEN_GRID_MG_COARSE2_EO_RUNGS  Grid-MG rungs whose deriv/action solves use the GCR
 //                  coarsest level on its even-odd Schur complement.  Unset or empty = none.
 //                  GRID_MG_COARSE_EO=1 does the same for level 1, on every Grid-MG rung.
+//   HASEN_GRID_MG_SMOOTHER_FULL_RUNGS  Grid-MG rungs whose deriv/action solves orthogonalise
+//                  every fine smoother step against all before it.  Unset or empty = none.
+//                  HASEN_GRID_MG_SMOOTHER_FULL_GROWTH (default 1.1): a rung goes back to the
+//                  GRID_MG_SMOOTHER_MMAX window once a solve takes more than this times its
+//                  iterations right after the last setup action, until the next one.  0 = never.
 //   HASEN_GRID_MIXED_CG_RUNGS  Ratio rungs (none in HASEN_GRID_MG_RUNGS) whose deriv and
 //                  action solves run Grid mixed-precision CG (one solver, cg_tol_drv).
 //   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS  Ratio rungs (none in HASEN_GRID_MG_HEATBATH_RUNGS)
@@ -660,6 +665,30 @@ int main(int argc, char **argv) {
     return grid_mg_dense_hb_rungs.count(k) ? GridMGHierarchy::Bottom::Dense
                                            : GridMGHierarchy::Bottom::GCR;
   };
+  // HASEN_GRID_MG_SMOOTHER_FULL_RUNGS=<csv>, a subset of HASEN_GRID_MG_RUNGS (unset or empty =
+  // none): in the deriv/action solves of these rungs every fine smoother step is orthogonal to
+  // all the ones before it (GridMGSchurSolver::FullSmootherWindow). For the rungs between the
+  // hierarchy's own mass and masses far from it. Their heatbaths, at the next mass, keep the
+  // hierarchy's setting.
+  const std::set<int> grid_mg_full_smoother_rungs = dense_rung_list(
+      "HASEN_GRID_MG_SMOOTHER_FULL_RUNGS", {}, grid_mg_listed_rungs, "HASEN_GRID_MG_RUNGS");
+  // HASEN_GRID_MG_SMOOTHER_FULL_GROWTH: as the gauge field moves away from the setup, these rungs'
+  // iterations rise faster than with the short window. Each rung goes back to the short one after
+  // a solve above this times its first iteration count since the last setup action, until the
+  // next action. 0 = never. Read only when rungs are listed.
+  RealD grid_mg_full_smoother_growth = 1.1;
+  if (const char *g = std::getenv("HASEN_GRID_MG_SMOOTHER_FULL_GROWTH");
+      g && *g && !grid_mg_full_smoother_rungs.empty()) {
+    char *end = nullptr;
+    grid_mg_full_smoother_growth = std::strtod(g, &end);
+    if (end == g || *end != '\0' ||
+        !(grid_mg_full_smoother_growth == 0.0 ||
+          (grid_mg_full_smoother_growth >= 1.0 && grid_mg_full_smoother_growth <= 1.0e6))) {
+      std::cerr << "HASEN_GRID_MG_SMOOTHER_FULL_GROWTH=" << g
+                << ": must be 0 (never) or a number >= 1.\n";
+      exit(1);
+    }
+  }
   // -- HASEN_GRID_MG_RUNGS: Grid multigrid rung solver ---------------------------
   // HASEN_GRID_MG_RUNGS=<csv> -- these rungs' DerivativeSolver AND ActionSolver (both solve
   //   Mpc(DenOp) at ladder[k]; one GridMGSchurSolver per rung fills both slots, at cg_tol_drv)
@@ -721,6 +750,8 @@ int main(int argc, char **argv) {
       for (int k : grid_mg_rungs) {
         GridMGRungSolver[k] = std::make_unique<GridMGSchurSolver>(
             *GridMGH, cg_tol_drv, Odd, "PF" + std::to_string(k), k == k0, grid_mg_bottom(k));
+        if (grid_mg_full_smoother_rungs.count(k))
+          GridMGRungSolver[k]->FullSmootherWindow(grid_mg_full_smoother_growth);
         // GRID_MG_OUTER_FP32: the fp32 operator at the mass this rung's deriv and S solve at.
         if (GridMGH->Params().outer_fp32) GridMGRungSolver[k]->OuterCyclesInFP32(*LightOpsF[k]);
       }
@@ -735,6 +766,17 @@ int main(int argc, char **argv) {
       for (int k : grid_mg_dense_hb_rungs) std::cout << " " << k;
       std::cout << " }" << (std::getenv("HASEN_GRID_MG_DENSE_HEATBATH_RUNGS") ? "" : " (default)")
                 << ", GCR coarsest level elsewhere" << std::endl;
+      if (!grid_mg_full_smoother_rungs.empty()) {
+        std::cout << GridLogMessage << "[Ladder] Grid-MG fine smoother: "
+                  << GridMGH->Params().smoother_nstep
+                  << " steps, each orthogonal to all before it, on rungs {";
+        for (int k : grid_mg_full_smoother_rungs) std::cout << " " << k;
+        std::cout << " }";
+        if (grid_mg_full_smoother_growth > 0.0)
+          std::cout << " until a solve takes more than " << grid_mg_full_smoother_growth
+                    << " x the iterations of the first one after a setup action";
+        std::cout << std::endl;
+      }
       if (!grid_mg_strong_rungs.empty()) {
         std::cout << GridLogMessage << "[Ladder] Grid-MG stronger GCR coarsest level ("
                   << GridMGH->Params().StrongBottomString() << ") on rungs {";
