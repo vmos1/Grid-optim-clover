@@ -2,7 +2,8 @@
 # =============================================================================
 # traj48_puregrid.sh -- FULL HMC trajectories of the compact-Schur
 # driver (production/hasen/gen_qcd_hasenbusch_tune_compact_schur.cc) at 48^3x96 on 4 GPU
-# nodes (16 ranks, 1 GPU each), inside an EXISTING allocation. A gauge + RNG
+# nodes (16 ranks, 1 GPU each), or at 72^3x192 on 27 (ENSEMBLE below, traj72_puregrid.sh),
+# inside an EXISTING allocation. A gauge + RNG
 # checkpoint is written after EVERY trajectory, and RESUME_FROM continues the
 # Markov chain of a previous run of THIS launcher. Never allocates, never submits.
 #
@@ -24,7 +25,10 @@
 # Caller overrides (everything else is fixed in this script):
 #   BASE                the workspace holding data/ and runs/; default: the folder that holds
 #                       this repository (set it when running from a worktree elsewhere)
-#   LADDER_PROFILE      baseG (default), c3, c2, c1 or custom: ladder and level layout, section 6
+#   ENSEMBLE            cl21_48_96_b6p3 (default) or cl21_72_192_b6p5: lattice, action, start
+#                       configuration, ladder, solver routes, nodes and ranks (section 1)
+#   LADDER_PROFILE      baseG (the 48^3 default), c3, c2, c1, b6p5 (the 72^3 default) or custom:
+#                       ladder and level layout, section 6
 #   N_TRAJ              default 1: trajectories in THIS run
 #   HMC_SEED_OFFSET     default 0; fresh start only (a resume restores the RNG state)
 #   RESUME_FROM         run dir of an earlier traj48_puregrid.sh run: restart (section 11)
@@ -32,14 +36,16 @@
 #                       its configuration and RNG state go into this run's action, replaying its
 #                       next trajectory under another ladder. A new chain, never a continuation.
 #   DIAG_START_CFG, DIAG_START_TRAJ  a fresh start from another configuration and
-#                       its trajectory number (default cfg_2000 / 2000), with HMC_SEED_OFFSET as
+#                       its trajectory number (default the ensemble's), with HMC_SEED_OFFSET as
 #                       usual: steps past a solver failure that a resume would replay.
 #   RESUME_TRAJ         default: RESUME_FROM's LAST complete checkpoint. An earlier one
 #                       REPLAYS trajectories that run already made (the replay test)
-#   HASEN_GRID_MG_RUNGS                default "0,1,2"  } rung solver routes, section 8.
-#   HASEN_GRID_MG_HEATBATH_RUNGS       default "0,1"    } Each may be set EMPTY (off),
-#   HASEN_GRID_MIXED_CG_RUNGS          default "3"      } e.g. HASEN_GRID_MG_HEATBATH_RUNGS=
-#   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS default "2,3"    }
+#   HASEN_GRID_MG_RUNGS                default "0,1,2"  } rung solver routes, section 8 (at
+#   HASEN_GRID_MG_HEATBATH_RUNGS       default "0,1"    } 72^3 multigrid on all four rungs).
+#   HASEN_GRID_MIXED_CG_RUNGS          default "3"      } Each may be set EMPTY (off),
+#   HASEN_GRID_MIXED_CG_HEATBATH_RUNGS default "2,3"    } e.g. HASEN_GRID_MG_HEATBATH_RUNGS=
+#   MG_SWITCHES         on (default) or off: the multigrid's faster settings (section 8). off =
+#                       the driver's own defaults. One set by the caller keeps its value.
 #   GRID_MG_*           pass through untouched (GridMGParams::from_env rejects typos)
 #   HASEN_GRID_<switch>=0  turns off one of the speed-up switches that section 8 turns on
 #   CHECKPOINT_ROOT     default $PSCRATCH/grid_pure_hmc/ckpt; "rundir" = <rundir>/ckpt on CFS
@@ -186,7 +192,7 @@ traj_table() {
 }
 
 # ---- 1. Inputs ---------------------------------------------------------------
-[ -n "${SLURM_JOB_ID:-}" ] || die "SLURM_JOB_ID is not set (the id of an existing 4-node allocation). $USAGE"
+[ -n "${SLURM_JOB_ID:-}" ] || die "SLURM_JOB_ID is not set (the id of an existing allocation). $USAGE"
 [[ "$SLURM_JOB_ID" =~ ^[0-9]+$ ]] || die "SLURM_JOB_ID must be a numeric job id, got '$SLURM_JOB_ID'"
 [ -n "${BIN:-}" ] || die "BIN is not set (path to the driver binary). $USAGE"
 [ -n "${RUN:-}" ] || die "RUN is not set (run name, becomes runs/<date>_<RUN>). $USAGE"
@@ -196,12 +202,33 @@ BIN=$(readlink -f "$BIN")
 BIN_SHA256=$(sha256sum "$BIN" | cut -d' ' -f1)
 DATE_TAG=$(date +%Y_%-m_%-d)                              # unpadded month and day
 
-# The allocation must already exist and span 4 nodes; this script only attaches
+# What differs between the ensembles. E_START is the default start configuration, E_ROUTES the
+# default of HASEN_GRID_MG_RUNGS, _MG_HEATBATH_RUNGS, _MIXED_CG_RUNGS, _MIXED_CG_HEATBATH_RUNGS,
+# E_BLOCK2 the level-2 multigrid blocks that go with the faster multigrid settings (empty = the
+# driver's 2.3.3.3), E_DENSE whether the dense coarsest level fits in the GPU's memory.
+ENSEMBLE=${ENSEMBLE:-cl21_48_96_b6p3}
+case "$ENSEMBLE" in
+  cl21_48_96_b6p3)     # the action of the ensemble's own Chroma input (cfg_2000)
+    E_LATT=48.48.48.96 E_MPI_GEOM=1.2.2.4 E_NODES=4 E_NTASKS=16
+    E_START=$BASE/data/cl21_48_96_b6p3_m0p2416_m0p2050-djm-3_cfg_2000.lime E_START_TRAJ=2000
+    E_BETA=6.3 E_U0=0.84570646270714 E_CSW=1.20536588031793 E_LIGHT=-0.2416 E_STRANGE=-0.2050
+    E_RAT_HI=32 E_PROFILE=baseG E_ROUTES=("0,1,2" "0,1" "3" "2,3") E_BLOCK2= E_DENSE=yes
+    ;;
+  cl21_72_192_b6p5)    # the action of the ensemble's own Chroma input (cfg_5000)
+    E_LATT=72.72.72.192 E_MPI_GEOM=3.3.3.4 E_NODES=27 E_NTASKS=108
+    E_START=$BASE/data/cl21_72_192_b6p5_m0p2091_m0p1778_cfg_5000.lime E_START_TRAJ=5000
+    E_BETA=6.5 E_U0=0.85703554213273 E_CSW=1.170082389372972 E_LIGHT=-0.2091 E_STRANGE=-0.1778
+    E_RAT_HI=35.0 E_PROFILE=b6p5 E_ROUTES=("0,1,2,3" "0,1,2,3" "" "") E_BLOCK2=3.3.3.3 E_DENSE=no
+    ;;
+  *) die "ENSEMBLE must be cl21_48_96_b6p3 or cl21_72_192_b6p5, got '$ENSEMBLE'" ;;
+esac
+
+# The allocation must already exist and span the nodes; this script only attaches
 # srun steps to it. (squeue is read-only.)
 JOB_STATE=$(squeue -h -j "$SLURM_JOB_ID" -o %T 2>/dev/null | head -1)
 [ "$JOB_STATE" = RUNNING ] || die "allocation $SLURM_JOB_ID is not RUNNING (state: '${JOB_STATE:-not found}'). This script never allocates."
 JOB_NODES=$(squeue -h -j "$SLURM_JOB_ID" -o %D 2>/dev/null | head -1)
-{ [[ "$JOB_NODES" =~ ^[0-9]+$ ]] && [ "$JOB_NODES" -ge 4 ]; } || die "allocation $SLURM_JOB_ID has '${JOB_NODES:-?}' node(s); this run needs 4"
+{ [[ "$JOB_NODES" =~ ^[0-9]+$ ]] && [ "$JOB_NODES" -ge "$E_NODES" ]; } || die "allocation $SLURM_JOB_ID has '${JOB_NODES:-?}' node(s); this run needs $E_NODES"
 ALLOC_LEFT_MIN=$(to_minutes "$(squeue -h -j "$SLURM_JOB_ID" -o %L 2>/dev/null | head -1)")
 
 # ---- 2. Caller overrides (read BEFORE the scrub in section 4) ----------------------
@@ -231,10 +258,12 @@ ALLOC_NCACHE_LARGE=${GRID_ALLOC_NCACHE_LARGE:-$ALLOC_NCACHE_DEFAULT}
 GPU_MON_MS=${GPU_MON_MS:-2000}
 VERBOSE_MEM_REQ=${INTEGRATOR_VERBOSE_MEM:-0}
 CHECKPOINT_ROOT=${CHECKPOINT_ROOT:-${PSCRATCH:+$PSCRATCH/grid_pure_hmc/ckpt}}
-if [ -z "${HASEN_GRID_MG_RUNGS+x}" ]; then HASEN_GRID_MG_RUNGS=0,1,2; fi
-if [ -z "${HASEN_GRID_MG_HEATBATH_RUNGS+x}" ]; then HASEN_GRID_MG_HEATBATH_RUNGS=0,1; fi
-if [ -z "${HASEN_GRID_MIXED_CG_RUNGS+x}" ]; then HASEN_GRID_MIXED_CG_RUNGS=3; fi
-if [ -z "${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS+x}" ]; then HASEN_GRID_MIXED_CG_HEATBATH_RUNGS=2,3; fi
+if [ -z "${HASEN_GRID_MG_RUNGS+x}" ]; then HASEN_GRID_MG_RUNGS=${E_ROUTES[0]}; fi
+if [ -z "${HASEN_GRID_MG_HEATBATH_RUNGS+x}" ]; then HASEN_GRID_MG_HEATBATH_RUNGS=${E_ROUTES[1]}; fi
+if [ -z "${HASEN_GRID_MIXED_CG_RUNGS+x}" ]; then HASEN_GRID_MIXED_CG_RUNGS=${E_ROUTES[2]}; fi
+if [ -z "${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS+x}" ]; then HASEN_GRID_MIXED_CG_HEATBATH_RUNGS=${E_ROUTES[3]}; fi
+MG_SWITCHES=${MG_SWITCHES:-on}
+[[ "$MG_SWITCHES" =~ ^(on|off)$ ]] || die "MG_SWITCHES must be on or off, got '$MG_SWITCHES'"
 [[ "$N_TRAJ" =~ ^[1-9][0-9]*$ ]] || die "N_TRAJ must be a positive integer, got '$N_TRAJ'"
 [ -z "$SEED_REQ" ] || [[ "$SEED_REQ" =~ ^[0-9]+$ ]] || die "HMC_SEED_OFFSET must be a non-negative integer, got '$SEED_REQ'"
 [ -z "$RESUME_TRAJ_REQ" ] || [ -n "$RESUME_FROM" ] || die "RESUME_TRAJ=$RESUME_TRAJ_REQ needs RESUME_FROM=<run dir>"
@@ -289,13 +318,13 @@ while read -r v; do
   unset "$v"
 done < <(compgen -e | grep -E '^(HASEN_|FORCES_|CKPT_|WCF_|INTEGRATOR_VERBOSE_MEM$|STRANGE_EVEN$|NO_METROP$|IMPORT_CFG$)' | grep -v -E '^(HASEN_GRID_|GRID_MG_)')
 
-# ---- 5. Physics (cl21 48^3x96 ensemble, Chroma cfg_2000 action) ---------------
-# The production values of this ensemble's action, identical to forces48_puregrid.sh.
+# ---- 5. Physics (the ensemble's action, from section 1) ---------------
+# The production values of the ensemble's action (48^3: identical to forces48_puregrid.sh).
 # Every value is exported even where a
 # default exists, so no params.h / driver default can differ from production.
-export LATT=48.48.48.96
-START_CFG=$BASE/data/cl21_48_96_b6p3_m0p2416_m0p2050-djm-3_cfg_2000.lime   # ILDG, 6.1 GB
-START_TRAJ=2000                                           # its trajectory number (section 11)
+export LATT=$E_LATT
+START_CFG=$E_START                                        # ILDG (6.1 GB at 48^3, 41 GB at 72^3)
+START_TRAJ=$E_START_TRAJ                                  # its trajectory number (section 11)
 # DIAG_START_CFG / DIAG_START_TRAJ: a FRESH start from another configuration, e.g. a
 # chain's ckpoint_lat.<n> with a new HMC_SEED_OFFSET, to continue past a solver failure that a
 # resume (RNG restored) would replay. Both or neither; ignored on a resume.
@@ -304,22 +333,23 @@ if [ -n "${DIAG_START_CFG:-}${DIAG_START_TRAJ:-}" ]; then
   START_CFG=$(readlink -f "$DIAG_START_CFG") || die "DIAG_START_CFG does not resolve: $DIAG_START_CFG"
   START_TRAJ=$DIAG_START_TRAJ
 fi
-export BETA=6.3
+export BETA=$E_BETA
 # U0, the mean-field u0 of the Luscher-Weisz rectangle coefficient -beta/(20 u0^2): the
 # driver's own default is 1.0 (tree level), so the ensemble's value is always set.
 # Production value:
-export U0=0.84570646270714
-export CSW=1.20536588031793
-export MASS_LIGHT=-0.2416                                 # must equal HASEN_LADDER[0]
-export MASS_STRANGE=-0.2050
+export U0=$E_U0
+export CSW=$E_CSW
+export MASS_LIGHT=$E_LIGHT                                 # must equal HASEN_LADDER[0]
+export MASS_STRANGE=$E_STRANGE
 # STOUT: the ensemble's smearing, equal to the params.h defaults (0.125 / 1); exported to pin it.
 export STOUT_RHO=0.125 STOUT_NSMEAR=1
 # Strange RHMC, 48^3: the ensemble's own rational approximation (its Chroma input): interval
 # [7e-4, 32], degree 15 for the action and the heatbath (error 4.0e-10), degree 12 for the force
 # (error 4.6e-8). lo 7e-4 lies below the smeared operator's lambda_min (~3e-3); the largest
 # eigenvalue is about 30.5, and the bounds check below stops a run that leaves the interval.
+# 72^3: the same with the interval's upper end at 35.
 # DIAG_RAT_*: header. RAT_DEGREE_MD=<n> from the caller overrides the force degree.
-export RAT_LO=${DIAG_RAT_LO:-7e-4} RAT_HI=${DIAG_RAT_HI:-32} RAT_DEGREE=${DIAG_RAT_DEGREE:-15}
+export RAT_LO=${DIAG_RAT_LO:-7e-4} RAT_HI=${DIAG_RAT_HI:-$E_RAT_HI} RAT_DEGREE=${DIAG_RAT_DEGREE:-15}
 export RAT_DEGREE_MD=${RAT_DEGREE_MD:-12}
 # Strange bounds check (when the binary has it, see below): every 10th refresh, tolerance 1e-6,
 # abort on FAIL. RAT_BOUNDS_CHECK_FREQ=0 turns it off, RAT_BOUNDS_CHECK_ABORT=0 only warns.
@@ -336,10 +366,11 @@ fi
 # Profile c3: 4 ratio rungs PF0..PF3 + bare-det tail at -0.1870, 3-level
 # ForceGradient: light rungs + LogDets outer (MDSTEPS=6), strange + tail middle
 # (x1), gauge inner (x2).
-# LADDER_PROFILE=baseG (default), c3 (above), c2, c1 or custom. baseG is the production
+# LADDER_PROFILE=baseG (the 48^3 default), c3 (above), c2, c1, b6p5 (72^3) or custom. baseG is the
+# production
 # ladder: -0.2416,-0.2400,-0.2320,-0.2180,-0.1870, tail on the inner (gauge) level,
 # MDSTEPS=12, strange level at the driver default.
-LADDER_PROFILE=${LADDER_PROFILE:-baseG}
+LADDER_PROFILE=${LADDER_PROFILE:-$E_PROFILE}
 # The CUSTOM_LEVEL_* family (header). Detected here, applied in the custom case.
 LEVEL_FAMILY=no
 [ -z "${CUSTOM_LEVEL_LIGHT:-}${CUSTOM_LEVEL_STRANGE:-}${CUSTOM_LEVEL_TAIL:-}${CUSTOM_LEVEL_GAUGE:-}${CUSTOM_LEVEL_MULT_1:-}${CUSTOM_LEVEL_MULT_2:-}${CUSTOM_LEVEL_MULT_3:-}" ] || LEVEL_FAMILY=yes
@@ -357,6 +388,12 @@ case "$LADDER_PROFILE" in
     unset HASEN_STRANGE_LEVEL HASEN_STRANGE_INNER_MULT
     export HASEN_TAIL_LEVEL=inner                         # production
     export MDSTEPS=12                                     # production
+    ;;
+  b6p5)     # the 72^3x192 ensemble's own ladder and steps
+    export HASEN_LADDER=-0.2091,-0.2060,-0.1970,-0.1850,-0.1600
+    unset HASEN_STRANGE_LEVEL HASEN_STRANGE_INNER_MULT
+    export HASEN_TAIL_LEVEL=inner
+    export MDSTEPS=14
     ;;
   # c1 and c2: two other tuned ladders. c1: four masses, three ratio rungs, a heavy bare-det
   # tail at +0.3044 on the light level, 2 levels, MDSTEPS 12. c2: c3's ladder in the 3-level
@@ -418,8 +455,9 @@ case "$LADDER_PROFILE" in
       fi
     fi
     ;;
-  *) die "LADDER_PROFILE must be c1, c2, c3, baseG or custom, got $LADDER_PROFILE" ;;
+  *) die "LADDER_PROFILE must be c1, c2, c3, baseG, b6p5 or custom, got $LADDER_PROFILE" ;;
 esac
+awk -v a="${HASEN_LADDER%%,*}" -v b="$MASS_LIGHT" 'BEGIN { exit !(a + 0 == b + 0) }' || die "the ladder starts at ${HASEN_LADDER%%,*}, the light quark of $ENSEMBLE is $MASS_LIGHT"
 # HASEN_STRANGE_RUNGS (ratio rungs moved to the strange level, driver 3-level only) is set by
 # the custom profile only (from CUSTOM_STRANGE_RUNGS); a named profile never carries it.
 [ "$LADDER_PROFILE" = custom ] || unset HASEN_STRANGE_RUNGS
@@ -539,6 +577,58 @@ for v in HASEN_GRID_SHARE_OP_FIELDS HASEN_GRID_RELIABLE_CG HASEN_GRID_FUSED_OUTE
     export "$v=1"
   fi
 done
+# ---- the multigrid's faster settings (MG_SWITCHES=on, the default) --------------------------
+# They change the path of a multigrid solve, never its tolerance: every solve still ends on the
+# same fp64 true residual, forces agree to the printed digits. Against the driver's defaults, over
+# whole trajectories: multigrid solves -32% at 48^3x96 on 4 nodes, -62% at 72^3x192 on 27.
+#   GRID_MG_GCR_REDUCE=fused   one global sum per GCR step on every level
+#   GRID_MG_COARSE_EO=1        level-1 solve, smoother and cycle on the even-odd Schur complement
+#   HASEN_GRID_MG_COARSE2_EO_RUNGS  the same for the coarsest level, on the rungs within 0.005 of
+#                              the hierarchy's mass: a more accurate coarsest solve costs
+#                              iterations at heavier masses. In place of the dense level, so
+#                              HASEN_GRID_MG_DENSE_RUNGS and _DENSE_HEATBATH_RUNGS are empty
+#   GRID_MG_COARSE2_CA=1       the coarsest solve with one global sum per cycle
+#   GRID_MG_COARSE_HALF=1, GRID_MG_HALF_BASIS=1  level-1 matrix and basis in 16-bit storage
+#   GRID_MG_OUTER_FP32=1       outer cycles in fp32 between fp64 residuals
+#   GRID_INNER_PRODUCT_LANES=1 fp32 inner products with one thread per SIMD lane
+#   HASEN_GRID_REUSE_SOLUTION=1  the solve that the action and the first (last) force share is
+#                              done once
+#   HASEN_GRID_MG_SMOOTHER_FULL_RUNGS  a stronger fine smoother while the setup is fresh, on the
+#                              rungs above the hierarchy's mass by at most 0.025. It pays at 0.024
+#                              and triples the iterations at 0.055
+#   GRID_MG_BLOCK2=3.3.3.3     72^3 only: the coarsest lattice needs even extents
+# A binary without the last of these switches runs on the driver's defaults, with a warning.
+mg_rungs_near() {  # rungs of HASEN_GRID_MG_RUNGS whose mass is above the lowest one's by <= $1; $2 = 1 with that one
+  awk -v ladder="$HASEN_LADDER" -v rungs="$HASEN_GRID_MG_RUNGS" -v width="$1" -v self="$2" 'BEGIN {
+    split(ladder, m, ","); n = split(rungs, r, ","); lo = r[1]
+    for (i = 2; i <= n; i++) if (r[i] < lo) lo = r[i]
+    for (i = 1; i <= n; i++) { d = m[r[i] + 1] - m[lo + 1]
+      if (r[i] == lo ? self : (d <= width + 1e-9)) out = out (out == "" ? "" : ",") r[i] }
+    print out }'
+}
+MG_ON=none
+if [ -n "${HASEN_GRID_MG_RUNGS:-}" ]; then
+  MG_ON=$MG_SWITCHES
+  if [ "$MG_ON" = on ] && [ "$(grep -c -a -F HASEN_GRID_MG_SMOOTHER_FULL_GROWTH "$BIN" || true)" -eq 0 ]; then
+    echo "WARNING: $BIN predates the multigrid's faster settings: running without them" >&2
+    MG_ON=no-binary
+  fi
+fi
+MG_DEFAULTS=()
+if [ "$MG_ON" = on ]; then
+  MG_DEFAULTS+=(GRID_MG_GCR_REDUCE=fused GRID_MG_COARSE_EO=1 GRID_MG_COARSE2_CA=1 GRID_MG_COARSE_HALF=1
+    GRID_MG_HALF_BASIS=1 GRID_MG_OUTER_FP32=1 GRID_INNER_PRODUCT_LANES=1 HASEN_GRID_REUSE_SOLUTION=1
+    HASEN_GRID_MG_COARSE2_EO_RUNGS="$(mg_rungs_near 0.005 1)"
+    HASEN_GRID_MG_SMOOTHER_FULL_RUNGS="$(mg_rungs_near 0.025 0)")
+  [ -z "$E_BLOCK2" ] || MG_DEFAULTS+=(GRID_MG_BLOCK2="$E_BLOCK2")
+fi
+if [ "$MG_ON" = on ] || { [ "$MG_ON" != none ] && [ "$E_DENSE" = no ]; }; then
+  MG_DEFAULTS+=(HASEN_GRID_MG_DENSE_RUNGS= HASEN_GRID_MG_DENSE_HEATBATH_RUNGS=)
+fi
+for kv in ${MG_DEFAULTS[@]+"${MG_DEFAULTS[@]}"}; do
+  v=${kv%%=*}
+  [ -n "${!v+x}" ] || export "$kv"      # the caller's value stands, an empty one included
+done
 HASEN_GRID_EXTRA=
 while read -r v; do
   [ -n "$v" ] || continue
@@ -547,7 +637,7 @@ while read -r v; do
   N_STR=$(grep -c -a -F "$v" "$BIN" || true)
   [ "$N_STR" -gt 0 ] || die "$v is set but $BIN does not contain that name (typo, or an older binary); unset it"
 done < <(compgen -e | grep '^HASEN_GRID_' | grep -v -x -E 'HASEN_GRID_(MG_RUNGS|MG_HEATBATH_RUNGS|MIXED_CG_RUNGS|MIXED_CG_HEATBATH_RUNGS)')
-GRID_MG_ENV=$(compgen -e | grep -E '^(GRID_MG_|HASEN_GRID_FUSED)' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)
+GRID_MG_ENV=$(compgen -e | grep -E '^(GRID_MG_|HASEN_GRID_FUSED|GRID_INNER_PRODUCT_LANES$)' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)
 
 # ---- 9. MPI / comms / threads -------------------------------------------------------
 # The comms flag set of forces48_puregrid.sh. NOT
@@ -562,10 +652,12 @@ export MPICH_GPU_IPC_ENABLED=${MPICH_GPU_IPC_ENABLED:-1} MPICH_RDMA_ENABLED_CUDA
 export MPICH_GPU_EAGER_REGISTER_HOST_MEM=${MPICH_GPU_EAGER_REGISTER_HOST_MEM:-0} MPICH_GPU_NO_ASYNC_MEMCPY=${MPICH_GPU_NO_ASYNC_MEMCPY:-0}
 export MPICH_OFI_NIC_POLICY=GPU
 export OMP_NUM_THREADS=8
-# 1.2.2.4, the production 48^3 split: local 48.24.24.24.
-MPI_GEOM=1.2.2.4
-NODES=4
-NTASKS=16
+# 1.2.2.4, the production 48^3 split: local 48.24.24.24. 72^3x192 on 3.3.3.4: local 24.24.24.48,
+# the same number of sites per GPU. The red-black grid needs the y, z and t extents of a rank
+# divisible by 4 (fp32 SIMD layout 1.2.2.2).
+MPI_GEOM=$E_MPI_GEOM
+NODES=$E_NODES
+NTASKS=$E_NTASKS
 # --device-mem caps Grid's device lattice cache; fields beyond it are evicted to host, so a
 # too-small cap costs time and a too-large one OOMs. 8000 is the SAFE default for any ladder,
 # not a measured need.
@@ -580,6 +672,9 @@ NTASKS=16
 # 28.4 GB; 64 -> 993 s, peak 33.1 GB (7.8 GB free); 127 -> 962 s, peak 37.3 GB (3.7 GB free).
 # The time saved is device allocations (about 2 ms each) that a kept block avoids. Raise it or
 # the cap only while >= 5 GB stays free.
+# With both, and the multigrid's faster settings: 72^3x192 on 27 nodes, cap 12000 -> 16000: 137 s
+# less per trajectory of 1,541, peak 32.0 -> 34.3 GB. 48^3, 16000 -> 18000: 7 s less of 761, peak
+# 33.4 -> 35.1 GB, so 16000 stays.
 if [ -n "$ALLOC_NCACHE_LARGE" ]; then export GRID_ALLOC_NCACHE_LARGE=$ALLOC_NCACHE_LARGE; fi
 GRID_ARGS=(--grid "$LATT" --mpi "$MPI_GEOM" --accelerator-threads 8 --shm 2048 --shm-mpi 0 --comms-overlap --device-mem "$DEVICE_MEM_MB")
 read -r -a GRID_EXTRA_WORDS <<< "${GRID_EXTRA_ARGS:-}"
@@ -596,7 +691,7 @@ case "$VERBOSE_MEM_REQ" in
   *)    export INTEGRATOR_VERBOSE_MEM=1; VERBOSE_MEM=on ;;
 esac
 
-# ---- 11. Start: fresh from cfg_2000, or RESUME from a checkpoint ------------------------
+# ---- 11. Start: fresh from START_CFG, or RESUME from a checkpoint -----------------------
 # The driver's checkpointer (driver "Checkpointer (config I/O)" block) is Grid's
 # ILDGHmcCheckpointer, switched on by CKPT_DIR:
 #   CKPT_DIR=<dir>         prefixes <dir>/ckpoint_lat, <dir>/ckpoint_lat_smr, <dir>/ckpoint_rng
@@ -735,7 +830,7 @@ fi
 # ---- 12. Run directory + checkpoint directory (refuse to overwrite) ----------------------
 # Checkpoints go to $PSCRATCH by default, linked from the run dir as <rundir>/ckpt:
 #   - 6.1 GB gauge + 1.1 GB RNG = 7.2 GB per trajectory (ckpoint_lat 6,115,299,576 B and
-#     ckpoint_rng 1,104,150,632 B at 48^3x96);
+#     ckpoint_rng 1,104,150,632 B at 48^3x96; 48.7 GB together at 72^3x192);
 #     144 GB for a 20-trajectory chain, against CFS's shared space and file-count quotas.
 #   - NERSC guidance puts active job checkpoints on $SCRATCH;
 #     Lustre also takes the 16-rank MPI-IO write.
@@ -785,7 +880,8 @@ export CKPT_DIR=$CKPT_PHYS
 export CKPT_INTERVAL=1
 {
   printf 'Checkpoints of this run: %s (filesystem: %s)\n' "$CKPT_PHYS" "$CKPT_FS"
-  printf 'Driver CKPT_DIR=%s CKPT_INTERVAL=1: after EVERY trajectory (accept or reject) ckpoint_lat.<n> (ILDG IEEE64BIG, 6.1 GB) and ckpoint_rng.<n> (serial + parallel RNG, 1.1 GB).\n' "$CKPT_PHYS"
+  printf 'Driver CKPT_DIR=%s CKPT_INTERVAL=1: after EVERY trajectory (accept or reject) ckpoint_lat.<n> (ILDG IEEE64BIG, %s GB) and ckpoint_rng.<n> (serial + parallel RNG, %s GB).\n' "$CKPT_PHYS" \
+    "$(awk -v b="$LAT_MIN" 'BEGIN { printf "%.1f", b / 1e9 }')" "$(awk -v b="$RNG_MIN" 'BEGIN { printf "%.1f", b / 1e9 }')"
   printf 'A checkpoint is complete when hmc.log has both its "Written BINARY RNG" and "Written ILDG Configuration on" lines.\n'
   if [ "$MODE" = resume ]; then
     printf 'Resumed from %s trajectory %s: ckpoint_lat.%s -> %s, ckpoint_rng.%s -> %s (symlinks).\n' "$PREV" "$RESUME_N" "$RESUME_N" "$RESUME_LAT" "$RESUME_N" "$RESUME_RNG"
@@ -858,7 +954,7 @@ ENV_KV=(
   "CKPT_RESUME_TRAJ=${CKPT_RESUME_TRAJ:-none}" "RESUME_FROM=${PREV:-none}" "RESUME_LAT=$RESUME_LAT"
   "RESUME_RNG_CSUM=${PREV_RNG_CSUM:-none}" "RESUME_PLAQ=${PREV_PLAQ:-none}"
   "CKPT_DIR=$CKPT_DIR" "CKPT_FS=$CKPT_FS" "CKPT_INTERVAL=$CKPT_INTERVAL" "SMEARED_CKPT=no"
-  "LATT=$LATT" "MPI=$MPI_GEOM" "NODES=$NODES" "NTASKS=$NTASKS"
+  "ENSEMBLE=$ENSEMBLE" "LATT=$LATT" "MPI=$MPI_GEOM" "NODES=$NODES" "NTASKS=$NTASKS"
   "LADDER=$HASEN_LADDER" "STRANGE_LEVEL=${HASEN_STRANGE_LEVEL:-default}" "STRANGE_INNER_MULT=${HASEN_STRANGE_INNER_MULT:-default}"
   "TAIL_LEVEL=${HASEN_TAIL_LEVEL:-none}" "STRANGE_RUNGS=${HASEN_STRANGE_RUNGS:-none}" "LADDER_PROFILE=$LADDER_PROFILE"
   "INTEGRATOR=$INTEGRATOR" "MDSTEPS=$MDSTEPS" "GAUGE_INNER_MULT=${GAUGE_INNER_MULT:-none}"
@@ -870,7 +966,7 @@ ENV_KV=(
   "TOL_DRV=$TUNE_CG_TOL_DERIV" "TOL_ACT=$TUNE_CG_TOL_ACTION" "TOL_STRANGE=$TUNE_CG_TOL_STRANGE"
   "GRID_MG_RUNGS=${HASEN_GRID_MG_RUNGS:-none}" "GRID_MG_HEATBATH_RUNGS=${HASEN_GRID_MG_HEATBATH_RUNGS:-none}"
   "GRID_MIXED_CG_RUNGS=${HASEN_GRID_MIXED_CG_RUNGS:-none}" "GRID_MIXED_CG_HEATBATH_RUNGS=${HASEN_GRID_MIXED_CG_HEATBATH_RUNGS:-none}"
-  "MPICH_IPC=$MPICH_GPU_IPC_ENABLED" "MPICH_RDMA=$MPICH_RDMA_ENABLED_CUDA"
+  "MG_SWITCHES=$MG_ON" "MPICH_IPC=$MPICH_GPU_IPC_ENABLED" "MPICH_RDMA=$MPICH_RDMA_ENABLED_CUDA"
   "MPICH_NIC=$MPICH_OFI_NIC_POLICY" "OMP=$OMP_NUM_THREADS" "DEVICE_MEM_MB=$DEVICE_MEM_MB"
   "ALLOC_NCACHE_LARGE=${ALLOC_NCACHE_LARGE:-grid}"
   "VERBOSE_MEM=$VERBOSE_MEM" "GPU_MON_MS=$GPU_MON_MS" "TIMEOUT_MIN=$TIMEOUT_MIN" "ALLOC_LEFT_MIN=${ALLOC_LEFT_MIN:-unknown}"
@@ -974,6 +1070,6 @@ fi
 echo "---- failures (assert / OOM / abort) ----"
 grep -a -i -E 'assert|abort|out of memory|cudaMalloc failed|EvictVictims|oom[-_ ]?kill|segmentation fault|bus error|floating point exception|FATAL|Grid : Error|srun: error|not found\. Aborting' "$LOG" | head -60
 echo "---- next segment (one line) ----"
-echo "SLURM_JOB_ID=<id> BIN=$BIN RUN=<next name> RESUME_FROM=$RUN_DIR bash $SELF"
+echo "ENSEMBLE=$ENSEMBLE SLURM_JOB_ID=<id> BIN=$BIN RUN=<next name> RESUME_FROM=$RUN_DIR bash $SELF"
 echo "log: $LOG"
 exit "$rc"
