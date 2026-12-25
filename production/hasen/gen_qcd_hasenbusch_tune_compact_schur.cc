@@ -676,6 +676,8 @@ int main(int argc, char **argv) {
         GridMGRungSolver[k] = std::make_unique<GridMGSchurSolver>(
             *GridMGH, cg_tol_drv, Odd, "PF" + std::to_string(k), k == k0,
             grid_mg_dense_rungs.count(k) > 0);
+        // GRID_MG_OUTER_FP32: the fp32 operator at the mass this rung's deriv and S solve at.
+        if (GridMGH->Params().outer_fp32) GridMGRungSolver[k]->OuterCyclesInFP32(*LightOpsF[k]);
       }
       std::cout << GridLogMessage << "[Ladder] Grid-MG hierarchy: donor rung " << k0
                 << " mass=" << ladder[k0] << " cb=Odd fp32, outer fp64 FGCR tol=" << cg_tol_drv
@@ -688,6 +690,10 @@ int main(int argc, char **argv) {
       for (int k : grid_mg_dense_hb_rungs) std::cout << " " << k;
       std::cout << " }" << (std::getenv("HASEN_GRID_MG_DENSE_HEATBATH_RUNGS") ? "" : " (default)")
                 << ", GCR coarsest level elsewhere" << std::endl;
+      if (GridMGH->Params().outer_fp32)
+        std::cout << GridLogMessage << "[Ladder] Grid-MG outer solves (GRID_MG_OUTER_FP32=1): GCR "
+                     "cycles in fp32 on each solve's own fp32 operator, rewritten from the fp64 one "
+                     "per call; fp64 residual at every restart" << std::endl;
     } else {
       std::cout << GridLogMessage << "[Ladder] Grid-MG: every listed rung is skipped by "
                                      "FORCES_ONLY; no hierarchy built" << std::endl;
@@ -781,6 +787,9 @@ int main(int argc, char **argv) {
           *GridMGH, cg_tol_act, Odd, "PF" + std::to_string(k) + " heatbath", /*donor=*/false,
           grid_mg_dense_hb_rungs.count(k) > 0);
       GridMGHeatbathSolver[k]->ImportIfHierarchyStale();
+      // The heatbath solves on NumOp, at the next mass.
+      if (GridMGH->Params().outer_fp32)
+        GridMGHeatbathSolver[k]->OuterCyclesInFP32(*LightOpsF[k + 1]);
     }
     // grid_reliable_cg_delta: 0 = MPCG, > 0 = reliable-update CG (HASEN_GRID_RELIABLE_CG).
     for (int k : grid_mixed_rungs)
