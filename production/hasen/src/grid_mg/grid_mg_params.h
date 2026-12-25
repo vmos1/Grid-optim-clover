@@ -61,6 +61,11 @@ struct GridMGParams {
   //      PrecGeneralisedConjugateResidualNonHermitian's ReductionMode. The null-vector
   //      generators and the fp64 outer solve are not affected.
   int gcr_reduce = 0;
+  // The level-1 solve, its smoother and its cycle on the even-odd Schur complement of the level-1
+  // operator (EvenOddCoarseOperator), for every solve; same tolerances and step counts. Needs the
+  // nearest-neighbour level-1 stencil and even global level-1 extents. The coarsest level's
+  // counterpart is chosen per solve (GridMGLevels::Bottom::GCREvenOdd).
+  bool coarse_eo = false;  // GRID_MG_COARSE_EO  0 (default) | 1
   static const char *ReduceName(int m)
   {
     return m == 0 ? "standard" : m == 1 ? "recurrence" : "fused";
@@ -115,6 +120,13 @@ struct GridMGParams {
   // unused). The same iterate as full GCR in exact arithmetic when coarse2_mmax >=
   // coarse2_nstep; rounding differs.
   bool coarse2_ca = false;       // GRID_MG_COARSE2_CA  0 (default) | 1
+  // The second, stronger GCR coarsest level (GridMGLevels::Bottom::GCRStrong), for the solves the
+  // caller puts on it; coarse2_shift and coarse2_maxiter are shared with the first. It pays at
+  // and next to the hierarchy's own mass only: further away the accurate solve of the wrong
+  // mass's coarse operator over-corrects the low modes and the outer iterations grow.
+  RealD coarse2_strong_tol = 0.05;  // GRID_MG_COARSE2_STRONG_TOL
+  int coarse2_strong_mmax = 16;     // GRID_MG_COARSE2_STRONG_MMAX
+  int coarse2_strong_nstep = 16;    // GRID_MG_COARSE2_STRONG_NSTEP
 
   // ---- outer: fp64 MrhsPGCRNonHermitian on the action's own linop; tol from the action ----
   int outer_maxiter = 1000;  // GRID_MG_OUTER_MAXITER  restart cycles
@@ -250,6 +262,20 @@ struct GridMGParams {
     if (coarse_half) os << " | coarse_half 1";
     if (coarse2_ca) os << " | coarse2_ca 1";
     if (outer_fp32) os << " | outer_fp32 1";
+    if (coarse_eo) os << " | coarse_eo 1";
+    const GridMGParams d;
+    if (coarse2_strong_tol != d.coarse2_strong_tol || coarse2_strong_mmax != d.coarse2_strong_mmax ||
+        coarse2_strong_nstep != d.coarse2_strong_nstep)
+      os << " | coarse2_strong " << StrongBottomString();
+    return os.str();
+  }
+
+  // The stronger coarsest level's settings, for the banner of a run that uses it.
+  std::string StrongBottomString() const
+  {
+    std::ostringstream os;
+    os << "tol/mmax/nstep " << coarse2_strong_tol << "/" << coarse2_strong_mmax << "/"
+       << coarse2_strong_nstep;
     return os.str();
   }
 
@@ -344,14 +370,15 @@ struct GridMGParams {
         "GRID_MG_COARSE2_SHIFT", "GRID_MG_L1_SMOOTHER_TOL", "GRID_MG_L1_SMOOTHER_MAXITER",
         "GRID_MG_L1_SMOOTHER_MMAX", "GRID_MG_L1_SMOOTHER_NSTEP",
         "GRID_MG_COARSE2_TOL", "GRID_MG_COARSE2_MAXITER", "GRID_MG_COARSE2_MMAX",
-        "GRID_MG_COARSE2_NSTEP",
+        "GRID_MG_COARSE2_NSTEP", "GRID_MG_COARSE2_STRONG_TOL", "GRID_MG_COARSE2_STRONG_MMAX",
+        "GRID_MG_COARSE2_STRONG_NSTEP",
         "GRID_MG_OUTER_MAXITER", "GRID_MG_OUTER_MMAX", "GRID_MG_OUTER_NSTEP",
         "GRID_MG_OUTER_FP32",
         "GRID_MG_THRESHOLD_COUNT", "GRID_MG_RSD_TOL_FACTOR", "GRID_MG_SEED", "GRID_MG_VERBOSE",
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
         "GRID_MG_GCR_REDUCE", "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN",
         "GRID_MG_REFRESH_ROUNDS", "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2",
-        "GRID_MG_TRAJ_RESET", "GRID_MG_COARSE_HALF", "GRID_MG_COARSE2_CA"};
+        "GRID_MG_TRAJ_RESET", "GRID_MG_COARSE_HALF", "GRID_MG_COARSE2_CA", "GRID_MG_COARSE_EO"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -393,6 +420,9 @@ struct GridMGParams {
     get_int("GRID_MG_COARSE2_MMAX", p.coarse2_mmax);
     get_int("GRID_MG_COARSE2_NSTEP", p.coarse2_nstep);
     get_bool("GRID_MG_COARSE2_CA", p.coarse2_ca);
+    get_real("GRID_MG_COARSE2_STRONG_TOL", p.coarse2_strong_tol);
+    get_int("GRID_MG_COARSE2_STRONG_MMAX", p.coarse2_strong_mmax);
+    get_int("GRID_MG_COARSE2_STRONG_NSTEP", p.coarse2_strong_nstep);
     get_int("GRID_MG_OUTER_MAXITER", p.outer_maxiter);
     get_int("GRID_MG_OUTER_MMAX", p.outer_mmax);
     get_int("GRID_MG_OUTER_NSTEP", p.outer_nstep);
@@ -433,6 +463,7 @@ struct GridMGParams {
     get_bool("GRID_MG_KEEP_LEVEL2", p.keep_level2);
     get_bool("GRID_MG_TRAJ_RESET", p.traj_reset);
     get_bool("GRID_MG_COARSE_HALF", p.coarse_half);
+    get_bool("GRID_MG_COARSE_EO", p.coarse_eo);
 
     // Sanity: values that would hang or silently misbehave.
     auto positive = [&](const char *name, long x) {
@@ -458,6 +489,8 @@ struct GridMGParams {
     positive("GRID_MG_COARSE2_MAXITER", p.coarse2_maxiter);
     positive("GRID_MG_COARSE2_MMAX", p.coarse2_mmax);
     positive("GRID_MG_COARSE2_NSTEP", p.coarse2_nstep);
+    positive("GRID_MG_COARSE2_STRONG_MMAX", p.coarse2_strong_mmax);
+    positive("GRID_MG_COARSE2_STRONG_NSTEP", p.coarse2_strong_nstep);
     positive("GRID_MG_OUTER_MAXITER", p.outer_maxiter);
     positive("GRID_MG_OUTER_MMAX", p.outer_mmax);
     positive("GRID_MG_OUTER_NSTEP", p.outer_nstep);
@@ -470,6 +503,8 @@ struct GridMGParams {
     non_negative("GRID_MG_RECOARSEN_EVERY", p.recoarsen_every);
     if (p.mem_log < 0 || p.mem_log > 2)
       fail("GRID_MG_MEM_LOG", std::to_string(p.mem_log).c_str(), "must be 0, 1 or 2");
+    if (p.coarse_eo && p.stencil1_hops != 1)
+      fail("GRID_MG_COARSE_EO", "1", "needs GRID_MG_STENCIL=nearest");
     if (!(p.rsd_tol_factor >= 1.0))
       fail("GRID_MG_RSD_TOL_FACTOR", std::to_string(p.rsd_tol_factor).c_str(), "must be >= 1");
     if (p.block[0] % 2 != 0)

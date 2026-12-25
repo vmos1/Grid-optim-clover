@@ -13,8 +13,8 @@
 //     y = g5 Mpc^-1 (g5 src),   sol = Mpc^-1 y.
 //
 // Each Mpc solve is a FRESH fp64 MrhsPGCRNonHermitian (Grid's class) on the action's own linop
-// from a zero guess, preconditioned by the shared GridMGHierarchy's fp32 chain on the dense or
-// GCR coarsest level, as this solver was built (GridMGLevels::OuterSolve). Correctness
+// from a zero guess, preconditioned by the shared GridMGHierarchy's fp32 chain on the dense, GCR
+// or stronger GCR coarsest level, as this solver was built (GridMGLevels::OuterSolve). Correctness
 // therefore never depends on the hierarchy's age: the multigrid only preconditions. After each
 // solve one extra linop.Op gives the true relative residual |Mpc x - b| / |b|, which is logged
 // and drives the two rebuild tiers:
@@ -52,6 +52,7 @@ namespace Grid {
 class GridMGSchurSolver : public RungSolverBase {
  public:
   using OperatorFunction<LatticeFermion>::operator();
+  typedef GridMGHierarchy::Bottom Bottom;
 
   struct SolveStats {
     int iterations = 0;       // outer PGCR steps (all restart cycles)
@@ -63,11 +64,10 @@ class GridMGSchurSolver : public RungSolverBase {
 
   // donor: this rung's SetGauge forwards to the hierarchy. Sharing rungs pass false: within a
   // force evaluation the gauge is the same object, so the donor's import is exact for them too.
-  // dense: precondition with the chain on the exact dense coarsest-level solve, else with the
-  // one on the GCR coarsest level; the hierarchy must carry that chain.
+  // bottom: precondition with the chain on this coarsest-level solve; the hierarchy must carry it.
   GridMGSchurSolver(GridMGHierarchy &H, RealD tol, int cb, std::string name, bool donor,
-                    bool dense = false)
-      : H_(H), tol_(tol), cb_(cb), name_(std::move(name)), donor_(donor), dense_(dense)
+                    Bottom bottom = Bottom::GCR)
+      : H_(H), tol_(tol), cb_(cb), name_(std::move(name)), donor_(donor), bottom_(bottom)
   {
     GRID_ASSERT(cb_ == Even || cb_ == Odd);
     if (H_.Checkerboard() != cb_) {
@@ -76,8 +76,8 @@ class GridMGSchurSolver : public RungSolverBase {
       GRID_ASSERT(0);
     }
     GRID_ASSERT(tol_ > 0.0);
-    if (!H_.HasBottom(CoarsestLevel())) {
-      std::cout << GridLogError << Tag() << (dense_ ? "dense" : "GCR")
+    if (!H_.HasBottom(bottom_)) {
+      std::cout << GridLogError << Tag() << GridMGLevels::BottomName(bottom_)
                 << " coarsest level asked for, but the hierarchy was built without it"
                 << std::endl;
       GRID_ASSERT(0);
@@ -209,10 +209,6 @@ class GridMGSchurSolver : public RungSolverBase {
                 << " | nearnull fine " << nn[0] << " coarse " << nn[1] << " galerkin " << nn[2]
                 << " lowdefect " << nn[3] << std::endl;
   }
-  GridMGHierarchy::Bottom CoarsestLevel() const
-  {
-    return dense_ ? GridMGHierarchy::Bottom::Dense : GridMGHierarchy::Bottom::GCR;
-  }
 
   // One Mpc solve from a zero guess with its true-residual check. No tier logic.
   SolveStats SolveOnce(LinearOperatorBase<LatticeFermion> &linop, const LatticeFermion &b,
@@ -224,10 +220,10 @@ class GridMGSchurSolver : public RungSolverBase {
     x.Checkerboard() = b.Checkerboard();
     // Grid's outer Krylov on the chain of this solver's coarsest level.
     if (outerF_) {
-      st.outer = H_.Levels().OuterSolveF(linop, outerF_->Linop(), b, x, tol_, CoarsestLevel(), name_);
+      st.outer = H_.Levels().OuterSolveF(linop, outerF_->Linop(), b, x, tol_, bottom_, name_);
       st.iterations = st.outer.iterations;
     } else {
-      st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, CoarsestLevel(), name_);
+      st.iterations = H_.Levels().OuterSolve(linop, b, x, tol_, bottom_, name_);
     }
 
     LatticeFermion r(b.Grid());
@@ -303,7 +299,7 @@ class GridMGSchurSolver : public RungSolverBase {
               << st.seconds << " gen " << H_.Generation() << " build " << H_.Builds()
               << " op_applies fine " << (H_.Counts().fine - fine0) << " coarse "
               << (H_.Counts().coarse - coarse0) << suffix
-              << (dense_ ? " bottom dense" : " bottom gcr") << fb << std::endl;
+              << " bottom " << GridMGLevels::BottomName(bottom_) << fb << std::endl;
   }
 
   GridMGHierarchy &H_;
@@ -311,7 +307,7 @@ class GridMGSchurSolver : public RungSolverBase {
   int cb_;
   std::string name_;
   bool donor_;
-  bool dense_;                    // dense coarsest level (else GCR)
+  Bottom bottom_;                 // the coarsest level of this solver's chain
   std::unique_ptr<OuterOperatorFP32> outerF_;  // GRID_MG_OUTER_FP32: null = fp64 outer cycles
   bool import_if_stale_ = false;  // heatbath mode, ImportIfHierarchyStale()
   long long calls_ = 0;
