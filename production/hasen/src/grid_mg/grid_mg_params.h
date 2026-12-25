@@ -55,6 +55,26 @@ struct GridMGParams {
   int stencil1_hops = 1;
   int stencil2_hops = 1;
 
+  // ---- global reductions per step of the chain's GCR solvers (fine smoother, level-1
+  //      smoother and solve, GCR bottom): GRID_MG_GCR_REDUCE = standard (four), recurrence
+  //      (three; the iterates are standard's) or fused (one; rounding differs). The values are
+  //      PrecGeneralisedConjugateResidualNonHermitian's ReductionMode. The null-vector
+  //      generators and the fp64 outer solve are not affected.
+  int gcr_reduce = 0;
+  // The level-1 basis in 16-bit storage after each coarsening (MultiRHSBlockProject::SetHalfBasis):
+  // half the memory and memory traffic of the fine-to-coarse transfers. The preconditioner's
+  // arithmetic changes, so solves converge to the same tolerance along different iterates.
+  bool half_basis = false;  // GRID_MG_HALF_BASIS  0 (default) | 1
+  // The level-1 solve, its smoother and its cycle on the even-odd Schur complement of the level-1
+  // operator (EvenOddCoarseOperator), for every solve; same tolerances and step counts. Needs the
+  // nearest-neighbour level-1 stencil and even global level-1 extents. The coarsest level's
+  // counterpart is chosen per solve (GridMGLevels::Bottom::GCREvenOdd).
+  bool coarse_eo = false;  // GRID_MG_COARSE_EO  0 (default) | 1
+  static const char *ReduceName(int m)
+  {
+    return m == 0 ? "standard" : m == 1 ? "recurrence" : "fused";
+  }
+
   // ---- aggregation blocks (physical sites; block[0] must be even on the red-black grid) ----
   Coordinate block;   // GRID_MG_BLOCK   default 4.4.4.4
   Coordinate block2;  // GRID_MG_BLOCK2  default 2.3.3.3, in level-1 sites
@@ -98,11 +118,21 @@ struct GridMGParams {
   int coarse2_maxiter = 1;       // GRID_MG_COARSE2_MAXITER
   int coarse2_mmax = 4;          // GRID_MG_COARSE2_MMAX
   int coarse2_nstep = 4;         // GRID_MG_COARSE2_NSTEP
+  // The GCR coarsest-level solve as s-step minimal residual (CommunicationAvoidingGCR):
+  // coarse2_nstep operator applications and ONE global sum per cycle, coarse2_maxiter cycles;
+  // of the k <= coarse2_nstep step iterates it keeps the first below coarse2_tol (coarse2_mmax
+  // unused). The same iterate as full GCR in exact arithmetic when coarse2_mmax >=
+  // coarse2_nstep; rounding differs.
+  bool coarse2_ca = false;       // GRID_MG_COARSE2_CA  0 (default) | 1
 
   // ---- outer: fp64 MrhsPGCRNonHermitian on the action's own linop; tol from the action ----
   int outer_maxiter = 1000;  // GRID_MG_OUTER_MAXITER  restart cycles
   int outer_mmax = 6;        // GRID_MG_OUTER_MMAX
   int outer_nstep = 6;       // GRID_MG_OUTER_NSTEP
+  // GRID_MG_OUTER_FP32 (0/1): 1 = the outer GCR cycles run in fp32, on the fp32 copy of the
+  // action's operator (outer_operator_fp32.h), with the residual recomputed in fp64 at every
+  // restart: the same tolerance on the fp64 residual, rounding differs.
+  bool outer_fp32 = false;
 
   // ---- rebuild cadence (two tiers) ----
   // Soft: an Mpc solve needing >= threshold_count outer iterations marks the soft action
@@ -141,6 +171,11 @@ struct GridMGParams {
   // end of a trajectory (GridMGHierarchy::NoteTrajectoryEnd: the HMC driver's observer and its
   // reversibility turning point); elsewhere (test_grid_mg_odd, FORCES_ONLY) it does nothing.
   bool traj_reset = true;      // GRID_MG_TRAJ_RESET  1 (default) | 0
+  // The level-1 operator's matrix in 16-bit storage after each coarsening
+  // (MultiGeneralCoarsenedOperator::SetHalfLinks): half its memory and matrix traffic; the
+  // preconditioner's arithmetic changes, so solves converge to the same tolerance along
+  // different iterates.
+  bool coarse_half = false;    // GRID_MG_COARSE_HALF  0 (default) | 1
 
   // ---- setup RNG and logging ----
   int seed = 4711;  // GRID_MG_SEED  the setup RNGs are reseeded from it at EVERY build
@@ -220,6 +255,12 @@ struct GridMGParams {
     // Printed only when not the default, so a default run's banner is unchanged.
     if (stencil1_hops != 1 || stencil2_hops != 1)
       os << " | stencil L1 " << StencilName(stencil1_hops) << " L2 " << StencilName(stencil2_hops);
+    if (gcr_reduce != 0) os << " | gcr_reduce " << ReduceName(gcr_reduce);
+    if (coarse_half) os << " | coarse_half 1";
+    if (coarse2_ca) os << " | coarse2_ca 1";
+    if (outer_fp32) os << " | outer_fp32 1";
+    if (coarse_eo) os << " | coarse_eo 1";
+    if (half_basis) os << " | half_basis 1";
     return os.str();
   }
 
@@ -274,7 +315,8 @@ struct GridMGParams {
       if (errno != 0 || end == v || *end != '\0') fail(name, v, "is not an integer");
       dst = (int)x;
     };
-    // The 0/1 knobs (GRID_MG_KEEP_LEVEL2, GRID_MG_TRAJ_RESET, GRID_MG_DIAG_HMC).
+    // The 0/1 knobs (GRID_MG_KEEP_LEVEL2, GRID_MG_TRAJ_RESET, GRID_MG_DIAG_HMC,
+    // GRID_MG_OUTER_FP32).
     auto get_bool = [&](const char *name, bool &dst) {
       int x = dst ? 1 : 0;
       get_int(name, x);
@@ -315,10 +357,13 @@ struct GridMGParams {
         "GRID_MG_COARSE2_TOL", "GRID_MG_COARSE2_MAXITER", "GRID_MG_COARSE2_MMAX",
         "GRID_MG_COARSE2_NSTEP",
         "GRID_MG_OUTER_MAXITER", "GRID_MG_OUTER_MMAX", "GRID_MG_OUTER_NSTEP",
+        "GRID_MG_OUTER_FP32",
         "GRID_MG_THRESHOLD_COUNT", "GRID_MG_RSD_TOL_FACTOR", "GRID_MG_SEED", "GRID_MG_VERBOSE",
         "GRID_MG_MEM_LOG", "GRID_MG_DIAG_HMC", "GRID_MG_STENCIL", "GRID_MG_STENCIL2",
-        "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN", "GRID_MG_REFRESH_ROUNDS",
-        "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2", "GRID_MG_TRAJ_RESET"};
+        "GRID_MG_GCR_REDUCE", "GRID_MG_SOFT_ACTION", "GRID_MG_ESCALATE_WITHIN",
+        "GRID_MG_REFRESH_ROUNDS", "GRID_MG_RECOARSEN_EVERY", "GRID_MG_KEEP_LEVEL2",
+        "GRID_MG_TRAJ_RESET", "GRID_MG_HALF_BASIS", "GRID_MG_COARSE_HALF", "GRID_MG_COARSE2_CA",
+        "GRID_MG_COARSE_EO"};
     for (char **e = environ; e && *e; ++e) {
       if (std::strncmp(*e, "GRID_MG_", 8) != 0) continue;
       const char *eq = std::strchr(*e, '=');
@@ -359,9 +404,11 @@ struct GridMGParams {
     get_int("GRID_MG_COARSE2_MAXITER", p.coarse2_maxiter);
     get_int("GRID_MG_COARSE2_MMAX", p.coarse2_mmax);
     get_int("GRID_MG_COARSE2_NSTEP", p.coarse2_nstep);
+    get_bool("GRID_MG_COARSE2_CA", p.coarse2_ca);
     get_int("GRID_MG_OUTER_MAXITER", p.outer_maxiter);
     get_int("GRID_MG_OUTER_MMAX", p.outer_mmax);
     get_int("GRID_MG_OUTER_NSTEP", p.outer_nstep);
+    get_bool("GRID_MG_OUTER_FP32", p.outer_fp32);
     get_int("GRID_MG_THRESHOLD_COUNT", p.threshold_count);
     get_real("GRID_MG_RSD_TOL_FACTOR", p.rsd_tol_factor);
     get_int("GRID_MG_SEED", p.seed);
@@ -378,6 +425,13 @@ struct GridMGParams {
     };
     get_stencil("GRID_MG_STENCIL", p.stencil1_hops);
     get_stencil("GRID_MG_STENCIL2", p.stencil2_hops);
+    if (const char *v = std::getenv("GRID_MG_GCR_REDUCE"); v && *v) {
+      const std::string s(v);
+      if (s == "standard") p.gcr_reduce = 0;
+      else if (s == "recurrence") p.gcr_reduce = 1;
+      else if (s == "fused") p.gcr_reduce = 2;
+      else fail("GRID_MG_GCR_REDUCE", v, "must be standard, recurrence or fused");
+    }
     if (const char *v = std::getenv("GRID_MG_SOFT_ACTION"); v && *v) {
       const std::string s(v);
       if (s == "rebuild") p.soft_action = kRebuild;
@@ -390,6 +444,9 @@ struct GridMGParams {
     get_int("GRID_MG_RECOARSEN_EVERY", p.recoarsen_every);
     get_bool("GRID_MG_KEEP_LEVEL2", p.keep_level2);
     get_bool("GRID_MG_TRAJ_RESET", p.traj_reset);
+    get_bool("GRID_MG_COARSE_HALF", p.coarse_half);
+    get_bool("GRID_MG_COARSE_EO", p.coarse_eo);
+    get_bool("GRID_MG_HALF_BASIS", p.half_basis);
 
     // Sanity: values that would hang or silently misbehave.
     auto positive = [&](const char *name, long x) {
@@ -427,6 +484,8 @@ struct GridMGParams {
     non_negative("GRID_MG_RECOARSEN_EVERY", p.recoarsen_every);
     if (p.mem_log < 0 || p.mem_log > 2)
       fail("GRID_MG_MEM_LOG", std::to_string(p.mem_log).c_str(), "must be 0, 1 or 2");
+    if (p.coarse_eo && p.stencil1_hops != 1)
+      fail("GRID_MG_COARSE_EO", "1", "needs GRID_MG_STENCIL=nearest");
     if (!(p.rsd_tol_factor >= 1.0))
       fail("GRID_MG_RSD_TOL_FACTOR", std::to_string(p.rsd_tol_factor).c_str(), "must be >= 1");
     if (p.block[0] % 2 != 0)

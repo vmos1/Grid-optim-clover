@@ -99,7 +99,9 @@ public:
   // and frees nothing.
   uint64_t DeviceBytes(void)
   {
-    return (uint64_t)(BLAS_V.capacity()+BLAS_F.capacity()+BLAS_C.capacity())*sizeof(scalar);
+    return (uint64_t)(BLAS_V.capacity()+BLAS_F.capacity()+BLAS_C.capacity())*sizeof(scalar)
+         + (uint64_t)HalfV.capacity()*sizeof(uint64_t) + (uint64_t)HalfVScale.capacity()*sizeof(float)
+         + (uint64_t)HalfVSite.capacity()*sizeof(int32_t);
   }
   // The import/export scratch grows to the largest right-hand-side count
   // any call has used and keeps that capacity.  Setup projects the whole
@@ -156,6 +158,7 @@ public:
     deviceVector<scalar>().swap(BLAS_V);
     deviceVector<scalar>().swap(BLAS_F);
     deviceVector<scalar>().swap(BLAS_C);
+    FreeHalfBasis();
     InvalidatePointers();
   }
   // The persistent pointer tables (PersistentPointers) point into BLAS_V/F/C:
@@ -171,6 +174,7 @@ public:
   void Allocate(int _nbasis,GridBase *_fgrid,GridBase *_cgrid)
   {
     InvalidatePointers();
+    FreeHalfBasis();   // a new basis: the caller imports it into the fp32 store
     nbasis=_nbasis;
 
     fine_grid=_fgrid;
@@ -200,6 +204,245 @@ public:
     GRID_ASSERT(block_vol == fine_vol/coarse_vol);
 
     BLAS_V.resize (fine_vol * words * nbasis );
+  }
+
+  ////////////////////////////////////////////////////////////////////////////
+  // 16-bit storage of the basis (SetHalfBasis).
+  //
+  // At one right hand side a projection or a promotion is one pass over the
+  // basis, and reading it is nearly all of the cost.  Here every basis vector
+  // on a block is kept in 16-bit fixed point, real and imaginary parts, with
+  // one float scale: element = q * scale, scale = largest |re| or |im| of the
+  // vector on the block / 32767.  The fp32 store is freed.  A transfer is one
+  // kernel that reads or writes the fine field in place, with no import or
+  // export copy around it, and accumulates in float.
+  //
+  // The elements are rounded to 1/65534 of the vector's largest one on the
+  // block: meant for a preconditioner.  Single precision fields, unvectorised
+  // coarse fields in mrhs order.  Only the blockProject / blockPromote pair
+  // (vector of fine fields, mrhs coarse field) works on it; the others need
+  // the fp32 store.  Allocate() brings that back, empty, for a new basis;
+  // SetHalfBasis(false) decodes into it.
+  ////////////////////////////////////////////////////////////////////////////
+  struct alignas(4) HalfComplex { int16_t re, im; };
+  bool HalfBasis = false;
+  deviceVector<uint64_t> HalfV;       // [coarse_vol][nbasis][block_vol][words], two elements each
+  deviceVector<float>    HalfVScale;  // [coarse_vol][nbasis]
+  deviceVector<int32_t>  HalfVSite;   // [coarse_vol][block_vol]: where the fine site's scalars start
+  int HalfVNsimd = 0;
+
+  void FreeHalfBasis(void)
+  {
+    deviceVector<uint64_t>().swap(HalfV);
+    deviceVector<float>().swap(HalfVScale);
+    deviceVector<int32_t>().swap(HalfVSite);
+    HalfBasis = false;
+  }
+
+  void SetHalfBasis(bool on)
+  {
+    if ( on == HalfBasis ) return;
+    const uint64_t vw   = block_vol*words;
+    const uint64_t ncol = coarse_vol*nbasis;
+    GRID_ASSERT(sizeof(scalar)==2*sizeof(float));
+    GRID_ASSERT(words%2==0);
+    if ( !on ) {
+      BLAS_V.resize(ncol*vw);
+      scalar *V = &BLAS_V[0];
+      const HalfComplex *H = (const HalfComplex *)&HalfV[0];
+      const float       *S = &HalfVScale[0];
+      accelerator_for(e,ncol*vw,1,{
+	  const float s = S[e/vw];
+	  V[e] = scalar(s*(float)H[e].re,s*(float)H[e].im);
+	});
+      FreeHalfBasis();
+      InvalidatePointers();
+      return;
+    }
+    GRID_ASSERT(BLAS_V.size()==ncol*vw);
+    HalfV.resize(ncol*vw/2);
+    HalfVScale.resize(ncol);
+    {
+      const scalar *V = &BLAS_V[0];
+      HalfComplex  *H = (HalfComplex *)&HalfV[0];
+      float        *S = &HalfVScale[0];
+      accelerator_for(c,ncol,1,{
+	  const scalar *a = V + c*vw;
+	  float m = 0.0f;
+	  for(uint64_t e=0;e<vw;e++){
+	    const float x = fabsf((float)a[e].real());
+	    const float y = fabsf((float)a[e].imag());
+	    m = (x > m) ? x : m;
+	    m = (y > m) ? y : m;
+	  }
+	  const float scale = (m > 0.0f) ? m/32767.0f : 1.0f;
+	  const float inv   = 1.0f/scale;
+	  S[c] = scale;
+	  for(uint64_t e=0;e<vw;e++){
+	    float x = rintf((float)a[e].real()*inv);
+	    float y = rintf((float)a[e].imag()*inv);
+	    x = (x > 32767.0f) ? 32767.0f : ((x < -32767.0f) ? -32767.0f : x);
+	    y = (y > 32767.0f) ? 32767.0f : ((y < -32767.0f) ? -32767.0f : y);
+	    H[c*vw+e].re = (int16_t)x;
+	    H[c*vw+e].im = (int16_t)y;
+	  }
+	});
+    }
+    // Scalar of the fine field that holds word 0 of block site sb of coarse
+    // site sc; word w is w*Nsimd further.
+    const int Nsimd = fine_grid->Nsimd();
+    const int nd    = coarse_grid->_ndimension;
+    std::vector<int32_t> site(fine_vol);
+    GRID_ASSERT(fine_vol*words < (uint64_t)std::numeric_limits<int32_t>::max());
+    thread_for(sf,fine_grid->oSites(),{
+	for(int lane=0;lane<Nsimd;lane++){
+	  Coordinate coor_f(nd), coor_l(nd), coor_b(nd), coor_c(nd);
+	  Lexicographic::CoorFromIndex(coor_f,sf,fine_grid->_rdimensions);
+	  Lexicographic::CoorFromIndex(coor_l,lane,fine_grid->_simd_layout);
+	  for(int d=0;d<nd;d++){
+	    coor_f[d] += fine_grid->_rdimensions[d]*coor_l[d];
+	    coor_b[d]  = coor_f[d]%block_ldimensions[d];
+	    coor_c[d]  = coor_f[d]/block_ldimensions[d];
+	  }
+	  int sc, sb;
+	  Lexicographic::IndexFromCoor(coor_c,sc,coarse_ldimensions);
+	  Lexicographic::IndexFromCoor(coor_b,sb,block_ldimensions);
+	  site[sc*block_vol+sb] = (int32_t)(sf*words*Nsimd+lane);
+	}
+      });
+    HalfVSite.resize(fine_vol);
+    acceleratorCopyToDevice((void *)&site[0],(void *)&HalfVSite[0],fine_vol*sizeof(int32_t));
+    HalfVNsimd = Nsimd;
+    deviceVector<scalar>().swap(BLAS_V);
+    InvalidatePointers();
+    HalfBasis = true;
+    std::cout << GridLogMessage << "MultiRHSBlockProject: basis in 16-bit storage, "
+	      << ncol*vw*sizeof(HalfComplex)/1.0e6 << " MB per rank (fp32 freed)" << std::endl;
+  }
+
+  // The lanes one thread computes: its own on a GPU, all on a CPU.
+  static accelerator_inline void HalfLanes(int n,int &l0,int &l1)
+  {
+#ifdef GRID_SIMT
+    l0 = acceleratorSIMTlane(n);
+    l1 = l0+1;
+#else
+    l0 = 0;
+    l1 = n;
+#endif
+  }
+
+  template<class fobj,class cobj>
+  void CheckHalf(std::vector<Lattice<fobj> > &fine,Lattice<cobj> &coarse_mrhs)
+  {
+    GRID_ASSERT(sizeof(typename fobj::scalar_type)==2*sizeof(float));
+    GRID_ASSERT(sizeof(typename cobj::scalar_type)==2*sizeof(float));
+    GRID_ASSERT(cobj::Nsimd()==1);
+    GRID_ASSERT((uint64_t)coarse_mrhs.Grid()->oSites()==coarse_vol*fine.size());
+    for(int v=0;v<(int)fine.size();v++){
+      GRID_ASSERT(fobj::Nsimd()==HalfVNsimd);
+      for(int d=0;d<coarse_grid->_ndimension;d++)
+	GRID_ASSERT(fine[v].Grid()->_rdimensions[d]==fine_grid->_rdimensions[d]);
+    }
+  }
+
+  // C_b = sum_x conj(V_xb) F_x.  Thread (coarse site, b): each reads its own
+  // basis vector in order, two elements at a time, and all share F.
+  template<class fobj,class cobj>
+  void ProjectHalf(std::vector<Lattice<fobj> > &fine,Lattice<cobj> &coarse_mrhs)
+  {
+    GRID_TRACE("ProjectHalf");
+    typedef typename fobj::scalar_type fscalar;
+    typedef typename cobj::scalar_type cscalar;
+    CheckHalf(fine,coarse_mrhs);
+    const uint64_t nrhs = fine.size();
+    const uint64_t bv   = block_vol;
+    const uint64_t nw   = words;
+    const uint64_t ns   = HalfVNsimd;
+    const int      nb   = nbasis;
+    const uint64_t *V    = &HalfV[0];
+    const float    *S    = &HalfVScale[0];
+    const int32_t  *site = &HalfVSite[0];
+    autoView(C_v,coarse_mrhs,AcceleratorWrite);
+    cscalar *cp = (cscalar *)&C_v[0];
+    for(uint64_t v=0;v<nrhs;v++){
+      autoView(F_v,fine[v],AcceleratorRead);
+      const fscalar *fp = (const fscalar *)&F_v[0];
+      accelerator_for(sc,coarse_vol,nb,{
+	  int b0, b1;
+	  HalfLanes(nb,b0,b1);
+	  for(int b=b0;b<b1;b++){
+	    const uint64_t *vb = V + (sc*nb+b)*bv*(nw/2);
+	    float ar = 0.0f, ai = 0.0f;
+	    for(uint64_t sb=0;sb<bv;sb++){
+	      const fscalar *f = fp + site[sc*bv+sb];
+	      for(uint64_t w=0;w<nw;w+=2){
+		const uint64_t u = vb[(sb*nw+w)/2];
+		const float r0 = (int16_t)(u      ), i0 = (int16_t)(u>>16);
+		const float r1 = (int16_t)(u >> 32), i1 = (int16_t)(u>>48);
+		const fscalar f0 = f[w*ns];
+		const fscalar f1 = f[(w+1)*ns];
+		const float x0 = f0.real(), y0 = f0.imag();
+		const float x1 = f1.real(), y1 = f1.imag();
+		ar += r0*x0 + i0*y0 + r1*x1 + i1*y1;
+		ai += r0*y0 - i0*x0 + r1*y1 - i1*x1;
+	      }
+	    }
+	    const float s = S[sc*nb+b];
+	    cp[(sc*nrhs+v)*nb+b] = cscalar(s*ar,s*ai);
+	  }
+	});
+    }
+  }
+
+  // F_x = sum_b V_xb C_b.  Thread (coarse site, x): neighbouring threads read
+  // neighbouring elements of a basis vector, and a block's threads share C.
+  template<class fobj,class cobj>
+  void PromoteHalf(std::vector<Lattice<fobj> > &fine,Lattice<cobj> &coarse_mrhs)
+  {
+    GRID_TRACE("PromoteHalf");
+    typedef typename fobj::scalar_type fscalar;
+    typedef typename cobj::scalar_type cscalar;
+    CheckHalf(fine,coarse_mrhs);
+    const uint64_t nrhs = fine.size();
+    const uint64_t bv   = block_vol;
+    const uint64_t nw   = words;
+    const uint64_t vw   = bv*nw;
+    const uint64_t ns   = HalfVNsimd;
+    const uint64_t nb   = nbasis;
+    const int      lanes = (int)(nw*((bv%4==0) ? 4 : 1));
+    const HalfComplex *H = (const HalfComplex *)&HalfV[0];
+    const float    *S    = &HalfVScale[0];
+    const int32_t  *site = &HalfVSite[0];
+    autoView(C_v,coarse_mrhs,AcceleratorRead);
+    const cscalar *cp = (const cscalar *)&C_v[0];
+    for(uint64_t v=0;v<nrhs;v++){
+      autoView(F_v,fine[v],AcceleratorWrite);
+      fscalar *fp = (fscalar *)&F_v[0];
+      accelerator_for(j,coarse_vol*vw/lanes,lanes,{
+	  int l0, l1;
+	  HalfLanes(lanes,l0,l1);
+	  for(int l=l0;l<l1;l++){
+	    const uint64_t i  = j*lanes+l;
+	    const uint64_t sc = i/vw;
+	    const uint64_t x  = i%vw;
+	    const HalfComplex *h = H + sc*nb*vw + x;    // basis vector b at h[b*vw]
+	    const cscalar     *c = cp + (sc*nrhs+v)*nb;
+	    const float       *s = S + sc*nb;
+	    float ar = 0.0f, ai = 0.0f;
+	    for(uint64_t b=0;b<nb;b++){
+	      const HalfComplex q = h[b*vw];
+	      const cscalar     z = c[b];
+	      const float t  = s[b];
+	      const float zr = t*z.real(), zi = t*z.imag();
+	      const float qr = q.re, qi = q.im;
+	      ar += qr*zr - qi*zi;
+	      ai += qr*zi + qi*zr;
+	    }
+	    fp[site[sc*bv+x/nw] + (x%nw)*ns] = fscalar(ar,ai);
+	  }
+	});
+    }
   }
   ////////////////////////////////////////////////////////////////////////////
   // The fine side is templated on the INCOMING vector object, not fixed to
@@ -844,6 +1087,7 @@ public:
   void ImportBasis(std::vector < Lattice<fobj> > &vecs)
   {
     //    std::cout << " BlockProjector Import basis size "<<vecs.size()<<std::endl;
+    GRID_ASSERT(!HalfBasis);
     ImportFineGridVectors(vecs,BLAS_V);
   }
 
@@ -981,6 +1225,7 @@ public:
     int _nbasis = sizeof(typename cobj::scalar_object)/sizeof(typename cobj::scalar_type);
     GRID_ASSERT(nbasis==_nbasis);
     GRID_ASSERT(coarse_mrhs.Grid()->_rdimensions[0]==nrhs);
+    if ( HalfBasis ) { ProjectHalf(fine,coarse_mrhs); return; }
 
     BLAS_F.resize (fine_vol * words * nrhs );
     BLAS_C.resize (coarse_vol * nbasis * nrhs );
@@ -1015,6 +1260,7 @@ public:
     int _nbasis = sizeof(typename cobj::scalar_object)/sizeof(typename cobj::scalar_type);
     GRID_ASSERT(nbasis==_nbasis);
     GRID_ASSERT(coarse_mrhs.Grid()->_rdimensions[0]==nrhs);
+    if ( HalfBasis ) { PromoteHalf(fine,coarse_mrhs); return; }
 
     BLAS_F.resize (fine_vol * words * nrhs );
     BLAS_C.resize (coarse_vol * nbasis * nrhs );
@@ -1056,6 +1302,7 @@ public:
   scalar *ptr_V = nullptr, *ptr_F = nullptr, *ptr_C = nullptr;
   void PersistentPointers(int nrhs)
   {
+    GRID_ASSERT(!HalfBasis);   // the fp32 basis is not kept: SetHalfBasis(false) first
     scalar *V = BLAS_V.size() ? &BLAS_V[0] : nullptr;
     scalar *F = BLAS_F.size() ? &BLAS_F[0] : nullptr;
     scalar *C = BLAS_C.size() ? &BLAS_C[0] : nullptr;

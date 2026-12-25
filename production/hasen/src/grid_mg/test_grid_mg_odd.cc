@@ -27,6 +27,14 @@
 //   |x - x_ref| / |x_ref| < 1e-6. Both solves stop near 1e-11 in the normal residual, so they
 //   agree to about the condition number times that; a solve that converges to something else
 //   (wrong parity, wrong operator, a broken chain) is off by O(1).
+// GRID_MG_OUTER_FP32=1 (outer GCR cycles in fp32) runs the same solves that way and adds, on
+// the GCR coarsest level, two solves whose fp32 operator is wrong at the start:
+//   OUTERF stale-gauge  the fp32 operator holds another gauge field when the solver is called: the
+//                       call must rewrite it (link_writes 1) and need the same iterations as
+//                       the SOLVE line;
+//   OUTERF wrong-mass   the solve is handed an fp32 operator of another mass, past the solver's
+//                       own copy: the fp64 residual must expose it (fallback 1) and the solve
+//                       still reach the tolerance.
 //
 // Usage (inside an allocation, 4 GPUs, one rank per GPU):
 //   test_grid_mg_odd --grid 16.16.16.48 --mpi 1.1.2.2 --cfg <lime> [--mass -0.245]
@@ -272,10 +280,11 @@ int main(int argc, char **argv)
       const std::string cbn = (cb == Odd) ? "odd" : "even";
       bool pass = true;
 
-      // ---- the hierarchy, with both coarsest levels, on the action operators' fp64 grid ----
+      // ---- the hierarchy, with every coarsest level, on the action operators' fp64 grid ----
       GridMGHierarchy::ChainOptions chains;
       chains.dense = true;
       chains.gcr = true;
+      chains.gcr_eo = params.coarse_eo;  // with GRID_MG_COARSE_EO=1, both levels even-odd too
       chains.rbGridD = &RBGrid_;
       GridMGHierarchy H(opF, &GridF, &RBGridF, cb, params, "test_" + cbn, chains);
       H.SetGauge(Usm);
@@ -323,10 +332,15 @@ int main(int argc, char **argv)
                   << " true_rel_residual=" << ref_rel << " solve_s=" << ref_s << std::endl;
 
       // ---- one normal-equation solve per coarsest level through the rung solver ----
-      for (const bool dense : {true, false}) {
-        const std::string bn = dense ? "dense" : "gcr";
-        GridMGSchurSolver S(H, tol, cb, "test_" + cbn + "_" + bn, /*donor=*/dense, dense);
+      int gcr_iters[2] = {0, 0};
+      typedef GridMGHierarchy::Bottom Bottom;
+      for (const Bottom bottom : {Bottom::Dense, Bottom::GCR, Bottom::GCREvenOdd}) {
+        if (!H.HasBottom(bottom)) continue;
+        const std::string bn = GridMGLevels::BottomName(bottom);
+        GridMGSchurSolver S(H, tol, cb, "test_" + cbn + "_" + bn, /*donor=*/bottom == Bottom::Dense,
+                            bottom);
         S.SetGauge(Usm);  // what the action wrapper does before each solve (the donor imports)
+        if (params.outer_fp32) S.OuterCyclesInFP32(opF);
         LatticeFermionD sol(&RBGrid_), diff(&RBGrid_);
         sol = Zero();
         sol.Checkerboard() = cb;
@@ -349,6 +363,54 @@ int main(int argc, char **argv)
                     << "," << S.Last(2).true_residual << " builds=" << H.Builds()
                     << " sol_cb=" << sol.Checkerboard() << (solve_ok ? " ok" : " BAD")
                     << std::endl;
+        if (bottom == Bottom::GCR) {
+          gcr_iters[0] = S.Last(1).iterations;
+          gcr_iters[1] = S.Last(2).iterations;
+        }
+      }
+      // ---- fp32 outer cycles from a wrong fp32 operator (file header) ----
+      if (params.outer_fp32) {
+        {
+          LatticeGaugeFieldF Uother(&GridF);
+          precisionChange(Uother, Umu);  // the unsmeared field
+          opF.ImportGauge(Uother);
+          GridMGSchurSolver S(H, tol, cb, "test_" + cbn + "_stale", /*donor=*/false, Bottom::GCR);
+          S.OuterCyclesInFP32(opF);
+          LatticeFermionD sol(&RBGrid_);
+          sol = Zero();
+          sol.Checkerboard() = cb;
+          S(Mpc, src, sol);
+          Mpc.HermOp(sol, res);
+          res = res - src;
+          const double rel = std::sqrt(norm2(res) / norm2(src));
+          const bool ok = (rel <= 1.0e-10) && S.OuterOperator()->LinkWrites() == 1 &&
+                          S.Last(1).iterations == gcr_iters[0] &&
+                          S.Last(2).iterations == gcr_iters[1] &&
+                          !S.Last(1).outer.fp64_fallback && !S.Last(2).outer.fp64_fallback;
+          pass = pass && ok;
+          if (boss)
+            std::cout << "OUTERF stale-gauge cb=" << cbn << " iters " << S.Last(1).iterations << "/"
+                      << S.Last(2).iterations << " (SOLVE " << gcr_iters[0] << "/" << gcr_iters[1]
+                      << ") link_writes " << S.OuterOperator()->LinkWrites()
+                      << " true_rel_residual=" << rel << (ok ? " ok" : " BAD") << std::endl;
+        }
+        {
+          WCF_f opWrong(UsmF, GridF, RBGridF, mass + 0.5, csw, csw, /*cF=*/1.0, anis, impl_pF);
+          SchurDiagMooeeOperator<WCF_f, LatticeFermionF> wrongF(opWrong);
+          LatticeFermionD x(&RBGrid_);
+          const GridMGLevels::OuterStatsF w = H.Levels().OuterSolveF(
+              Mpc, wrongF, src, x, tol, GridMGLevels::Bottom::GCR, "test_" + cbn + "_wrong_mass");
+          Mpc.Op(x, res);
+          res = res - src;
+          const double rel = std::sqrt(norm2(res) / norm2(src));
+          const bool ok = w.fp64_fallback && (rel <= 1.0e-10);
+          pass = pass && ok;
+          if (boss)
+            std::cout << "OUTERF wrong-mass cb=" << cbn << " fallback " << w.fp64_fallback
+                      << " iters " << w.iterations << " fp64_updates " << w.fp64_updates
+                      << " fp64_over_fp32 " << w.worst_ratio << " true_rel_residual=" << rel
+                      << (ok ? " ok" : " BAD") << std::endl;
+        }
       }
       // ---- --recoarsen-check: recoarsen on the SAME gauge field must change nothing ----
       // Stages, each followed by the same measurements against the build's: the level-1 and
@@ -438,8 +500,10 @@ int main(int argc, char **argv)
           int it[2][2] = {{-1, -1}, {-1, -1}};
           for (const bool dense : {true, false}) {
             if (!dense && !full) continue;
-            GridMGSchurSolver S(H, tol, cb, "rc_" + stage + (dense ? "_dense" : "_gcr"), dense, dense);
+            GridMGSchurSolver S(H, tol, cb, "rc_" + stage + (dense ? "_dense" : "_gcr"), dense,
+                                dense ? Bottom::Dense : Bottom::GCR);
             S.SetGauge(Ug);
+            if (params.outer_fp32) S.OuterCyclesInFP32(opF);
             LatticeFermionD sol(&RBGrid_);
             sol = Zero();
             sol.Checkerboard() = cb;

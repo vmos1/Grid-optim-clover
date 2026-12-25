@@ -40,6 +40,7 @@ class TwoFlavourSchurCloverRatioActionRungSolver
         heatbath_rung_(dynamic_cast<RungSolverBase *>(&heatbath_cg)) {}
 
   void refresh(const GaugeField &U, GridSerialRNG &sRNG, GridParallelRNG &pRNG) override {
+    solver_.NewPseudofermion();
     solver_.SetGauge(U);
     if (heatbath_rung_) heatbath_rung_->SetGauge(U);
     Base::refresh(U, sRNG, pRNG);
