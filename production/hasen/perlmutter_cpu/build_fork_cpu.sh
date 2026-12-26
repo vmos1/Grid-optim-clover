@@ -32,10 +32,10 @@ source "${REPO}/workflow/paths.sh"          # TREE (= REPO) and defaults
 [[ -d "${WS}/installs" && -d "${WS}/lime-install" ]] ||
   { echo "ERROR: WS=${WS} is not the workspace root (no installs/ or lime-install/)" >&2; exit 1; }
 
-# 56726e2b = v6.0-pure-hmc + two CPU compile fixes, same values on GPU: MultiRHSBlockCGLinalg.h
-# (BLAS constants in the field's scalar type) and WilsonCloverHelpers.h (modes of the fused
-# kernels defined in every build). v6.0-pure-hmc alone does not compile on CPU.
-GRID_REF=${GRID_REF:-56726e2b}
+# 7a1cdf7b = v6.1 + two CPU compile fixes, same values on GPU: MultiRHSBlockCGLinalg.h (BLAS
+# constants in the field's scalar type) and WilsonCloverHelpers.h (modes of the fused kernels
+# defined in every build). v6.1 alone does not compile on CPU.
+GRID_REF=${GRID_REF:-7a1cdf7b}
 GRID_SHA=$(git -C "${TREE}" rev-parse --short=8 "${GRID_REF}^{commit}")
 RELEASE=fork-${GRID_SHA}_cpu
 export BUILD=${WS}/builds/grid-${RELEASE}
@@ -144,7 +144,7 @@ driver() {
 tests() {
   require_job
   check_sources
-  TESTS=${TESTS:-"test_grid_mg_odd test_cmunu_stencil test_multishift_single_shifts"} \
+  TESTS=${TESTS:-"test_grid_mg_odd test_half_basis test_cmunu_stencil test_multishift_single_shifts"} \
     bash "${REPO}/workflow/build_tests_fork.sh"
   prov "tests:      $(now) on $(hostname), job ${SLURM_JOB_ID:-none}, workflow/build_tests_fork.sh"
 }

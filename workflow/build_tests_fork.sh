@@ -11,6 +11,7 @@
 #   test_multishift_single_shifts  production/hasen/tests/test_multishift_single_shifts.cc
 # Also known, built when named in TESTS:
 #   test_hop_clover_fused    production/hasen/tests/test_hop_clover_fused.cc
+#   test_half_basis          production/hasen/src/grid_mg/test_half_basis.cc
 # Env overrides: TREE, BUILD, INSTALL_BIN, TESTS (space-separated subset), NICE, OUTDIR.
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)
@@ -44,7 +45,7 @@ mkdir -p "$OUTDIR" "$INSTALL_BIN"
 
 src_of() {
   case "$1" in
-    test_grid_mg_odd) echo "$HB/src/grid_mg/$1.cc" ;;
+    test_grid_mg_odd|test_half_basis) echo "$HB/src/grid_mg/$1.cc" ;;
     test_fused_clover_force|test_cmunu_stencil|test_fast_import|test_multishift_single_shifts|test_hop_clover_fused) echo "$HB/tests/$1.cc" ;;
     *) echo "ERROR: unknown test $1" >&2; exit 2 ;;
   esac

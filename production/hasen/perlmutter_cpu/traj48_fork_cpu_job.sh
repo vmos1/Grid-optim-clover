@@ -29,6 +29,9 @@
 #            default, an exact dense solve on the two lightest rungs. Its matrix inversion runs at
 #            every multigrid build and refresh, seconds on GPUs but minutes on these nodes. Changes
 #            solver iterations, not the physics beyond solver tolerance.
+#   MG       the multigrid's faster settings. all (default): every one, as on the GPU nodes. noeo:
+#            without the level-1 even-odd solve and the 16-bit matrix and basis, as fast as all on
+#            these nodes. off: the driver's defaults, slower. Same tolerances in all three.
 #   KERNEL   the Wilson kernel flag, default --dslash-unroll; KERNEL= for the generic kernel.
 #   NTRAJ (1), TMIN (launcher timeout in minutes, 180; keep it under --time), NAME (run name).
 #            A chain: sbatch --time=24:00:00 --export=ALL,TREE_DIR=...,NTRAJ=10,TMIN=1420,NAME=...
@@ -41,11 +44,12 @@ set -uo pipefail
 TREE_DIR=${TREE_DIR:?set TREE_DIR to the repository or worktree that holds the launchers}
 ROOT=${WS:-$(dirname "$(dirname "$(git -C "$TREE_DIR" rev-parse --path-format=absolute --git-common-dir)")")}
 LAUNCH=$TREE_DIR/production/hasen/perlmutter_cpu/traj48_puregrid_cpu.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-56726e2b_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/dev/fork-7a1cdf7b_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 SETUP=${SETUP:-baseline}
 ROUTES=${ROUTES:-cpu}
 STRANGE=${STRANGE:-single}
 DENSE=${DENSE:-0}
+MG=${MG:-all}
 KERNEL=${KERNEL---dslash-unroll}
 NTRAJ=${NTRAJ:-1}
 TMIN=${TMIN:-180}
@@ -61,13 +65,13 @@ if [ -n "$FROM_RUN" ]; then
 fi
 
 echo "=== job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}, $(date), BIN=${BIN} LAUNCH=${LAUNCH}"
-echo "SETUP=${SETUP} ROUTES=${ROUTES} STRANGE=${STRANGE} DENSE=${DENSE} KERNEL='${KERNEL}' NTRAJ=${NTRAJ} NAME=${NAME}"
+echo "SETUP=${SETUP} ROUTES=${ROUTES} STRANGE=${STRANGE} DENSE=${DENSE} MG=${MG} KERNEL='${KERNEL}' NTRAJ=${NTRAJ} NAME=${NAME}"
 lscpu | grep -E "^(Model name|Socket|Core|NUMA node\(s\))"
 
 # No route, speed-up or MG knob may leak from the submitting shell into the case.
 while read -r v; do
   unset "$v"
-done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|LADDER_PROFILE$|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|RESUME_FROM$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$|RAT_DEGREE_MD$)' || true)
+done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|LADDER_PROFILE$|MG_SWITCHES$|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|RESUME_FROM$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$|RAT_DEGREE_MD$)' || true)
 
 CASE_ENV=(GRID_EXTRA_ARGS="$KERNEL")
 case $ROUTES in
@@ -94,6 +98,13 @@ case $DENSE in
   1) ;;
   *) echo "DENSE must be 0 or 1, got '$DENSE'"; exit 2 ;;
 esac
+case $MG in
+  all)  CASE_ENV+=(MG_SWITCHES=on) ;;
+  noeo) CASE_ENV+=(MG_SWITCHES=on GRID_MG_COARSE_EO=0 GRID_MG_COARSE_HALF=0 GRID_MG_HALF_BASIS=0) ;;
+  off)  CASE_ENV+=(MG_SWITCHES=off) ;;
+  *)    echo "unknown MG '$MG' (all noeo off)"; exit 2 ;;
+esac
+[ "$DENSE" = 0 ] || [ "$MG" = off ] || { echo "DENSE=1 needs MG=off"; exit 2; }
 [ -z "$FROM" ] || CASE_ENV+=(RESUME_FROM="$FROM")
 
 echo
