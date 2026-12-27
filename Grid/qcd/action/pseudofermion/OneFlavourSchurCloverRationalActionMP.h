@@ -30,7 +30,8 @@
 // per trajectory; keeping them full-DP avoids any accept/reject bias).
 // Overrides deriv() to use ConjugateGradientMultiShiftMixedPrec for the
 // MD force evaluation -- the dominant cost -- or, with md_single_shifts set in the
-// OneFlavourSchurRationalExtras, ConjugateGradientMultiShiftSingleShifts.
+// OneFlavourSchurRationalExtras, ConjugateGradientMultiShiftSingleShifts, or, with
+// HASEN_GRID_STRANGE_MD_DOUBLE=1, ConjugateGradientMultiShift in double.
 
 #include <Grid/qcd/action/pseudofermion/OneFlavourSchurCloverRationalAction.h>
 #include <Grid/qcd/action/fermion/WilsonCloverFermion.h>
@@ -52,6 +53,17 @@ NAMESPACE_BEGIN(Grid);
 // parsed by ImportSkipEnv (import_guard.h), the strict 0/1 reader of the hasen switches.
 inline bool RationalForceTimersEnabled() {
   static const bool on = ImportSkipEnv("HASEN_GRID_STRANGE_TIMERS");
+  return on;
+}
+// Force solver precision (HASEN_GRID_STRANGE_MD_DOUBLE=1, read once, default OFF): deriv() solves
+// the force multishift in double precision (ConjugateGradientMultiShift, the base's solver) and
+// does not refresh the single-precision operator; the force assembly after the solve is the same
+// either way. For fields on which the mixed-precision solver needs far more iterations than the
+// double one (rough fields, e.g. the first trajectories from a random start). Off: the
+// mixed-precision solver, or the single-shifts one with md_single_shifts. Both switches on is an
+// error.
+inline bool StrangeMdDoubleEnabled() {
+  static const bool on = ImportSkipEnv("HASEN_GRID_STRANGE_MD_DOUBLE");
   return on;
 }
 struct RationalPhaseClock {
@@ -94,7 +106,20 @@ class OneFlavourSchurCloverRationalActionMP
                                         const OneFlavourSchurRationalExtras &x =
                                             OneFlavourSchurRationalExtras())
       : Base(opD, p, x), opF_(opF), sp_rbgrid_(sp_rbgrid),
-        reliable_freq_(reliable_update_freq) {}
+        reliable_freq_(reliable_update_freq) {
+    if (StrangeMdDoubleEnabled()) {
+      if (this->extras.md_single_shifts) {
+        std::cout << GridLogError << "OneFlavourSchurCloverRationalActionMP: "
+                  << "HASEN_GRID_STRANGE_MD_DOUBLE=1 and md_single_shifts "
+                  << "(HASEN_GRID_STRANGE_SINGLE_SHIFTS=1) ask for two different force solvers: "
+                  << "set one of them" << std::endl;
+        GRID_ASSERT(0);
+      }
+      std::cout << GridLogMessage << "OneFlavourSchurCloverRationalActionMP: "
+                << "HASEN_GRID_STRANGE_MD_DOUBLE=1, force multishift in double precision"
+                << std::endl;
+    }
+  }
 
   void deriv(const GaugeField &U, GaugeField &dSdU) override {
     auto &FermOp   = this->FermOp;
@@ -118,38 +143,47 @@ class OneFlavourSchurCloverRationalActionMP
     GuardedImportGauge(FermOp, U);
     clk.lap(t_impD);
 
-    // Refresh the single-precision operator from the RAW gauge field U.
-    // (Not FermOp.Umu, which is the internally-doubled -0.5*U storage and
-    // would get re-doubled if fed to opF_.ImportGauge.)
-    typename ImplF::GaugeField UmuF(opF_.GaugeGrid());
-    // With HASEN_GRID_FAST_LINKS on (the default) one precisionChange with a persistent workspace
-    // (hasen/fast_import.h), with =0 the per-direction PeekIndex / precisionChange / PokeIndex.
-    HasenGaugeToSingle(UmuF, U);
-    clk.lap(t_prec);
-    GuardedImportGauge(opF_, UmuF);
-    clk.lap(t_impF);
-
     SchurDifferentiableOperator<ImplD> Mpc(FermOp);
-    SchurDifferentiableOperator<ImplF> Mpc_f(opF_);
-
-    if (this->extras.md_single_shifts) {
-      // The shift fields in single precision as well; every shift returned at a double-precision
-      // true residual at or below the force tolerance, as below.
-      ConjugateGradientMultiShiftSingleShifts<FermionField, typename ImplF::FermionField>
-          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
-      msCG.FuseInnerProducts = this->extras.md_fuse_inner_products;
-      msCG.FuseShiftUpdates = this->extras.md_fuse_shift_updates;
-      msCG.RefineCGTrueResidual = this->extras.md_refine_cg_true_residual;
+    if (StrangeMdDoubleEnabled()) {
+      // Double-precision force solve: the single-precision operator is not used.
+      ConjugateGradientMultiShift<FermionField> msCGd(this->param.MaxIter, PowerNegHalf);
       clk.lap(t_setup);
-      msCG(Mpc, PhiOdd, MPhi_k);
+      msCGd(Mpc, PhiOdd, MPhi_k);
+      clk.lap(t_solve);
     } else {
-      ConjugateGradientMultiShiftMixedPrec<FermionField,
-                                           typename ImplF::FermionField>
-          msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
-      clk.lap(t_setup);
-      msCG(Mpc, PhiOdd, MPhi_k);
+      // Refresh the single-precision operator from the RAW gauge field U.
+      // (Not FermOp.Umu, which is the internally-doubled -0.5*U storage and
+      // would get re-doubled if fed to opF_.ImportGauge.)
+      typename ImplF::GaugeField UmuF(opF_.GaugeGrid());
+      // With HASEN_GRID_FAST_LINKS on (the default) one precisionChange with a persistent
+      // workspace (hasen/fast_import.h), with =0 the per-direction PeekIndex / precisionChange /
+      // PokeIndex.
+      HasenGaugeToSingle(UmuF, U);
+      clk.lap(t_prec);
+      GuardedImportGauge(opF_, UmuF);
+      clk.lap(t_impF);
+
+      SchurDifferentiableOperator<ImplF> Mpc_f(opF_);
+
+      if (this->extras.md_single_shifts) {
+        // The shift fields in single precision as well; every shift returned at a double-precision
+        // true residual at or below the force tolerance, as below.
+        ConjugateGradientMultiShiftSingleShifts<FermionField, typename ImplF::FermionField>
+            msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+        msCG.FuseInnerProducts = this->extras.md_fuse_inner_products;
+        msCG.FuseShiftUpdates = this->extras.md_fuse_shift_updates;
+        msCG.RefineCGTrueResidual = this->extras.md_refine_cg_true_residual;
+        clk.lap(t_setup);
+        msCG(Mpc, PhiOdd, MPhi_k);
+      } else {
+        ConjugateGradientMultiShiftMixedPrec<FermionField,
+                                             typename ImplF::FermionField>
+            msCG(this->param.MaxIter, PowerNegHalf, sp_rbgrid_, Mpc_f, reliable_freq_);
+        clk.lap(t_setup);
+        msCG(Mpc, PhiOdd, MPhi_k);
+      }
+      clk.lap(t_solve);
     }
-    clk.lap(t_solve);
 
     dSdU = Zero();
     clk.lap(t_axpy);
