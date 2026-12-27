@@ -7,15 +7,13 @@
 #
 # The lq3 (CPU) twin of smoke16_puregrid_lq.sh (lq2) and so of ../perlmutter/smoke16_puregrid.sh:
 # physics, ladder, integrator, seed, tolerances, default speed-ups, ENV line and summary are
-# those launchers', value for value. Only the machine layer differs, and it is mode 1's proven
-# lq3 recipe (grid-lqcd-workflow 5_studies/hasenbusch_tune/lq/gate16_puregrid.sh, LQ_TARGET=cpu,
-# release m10_cpu, e.g. runs/2026_11_20_lq_gate16_mg_cpu, job 1363667):
+# those launchers', value for value. Only the machine layer differs:
 #   - machines/lq.sh with LQ_TARGET=cpu (EL9 only: spack gcc 15.3, Grid-CPU's OpenMPI 4.1.8 at
 #     /lustre2/nplqcd/install/openmpi-4.1.8-ucx-gcc15, OMPI_MCA_pml/osc=ucx,
 #     UCX_NET_DEVICES=mlx5_0:1; srun hands these to every rank, no mpirun -x needed);
 #   - srun --mpi=pmix --cpus-per-task=T --cpu-bind=cores, OMP_NUM_THREADS=T OMP_PLACES=cores
-#     OMP_PROC_BIND=close (gate16_puregrid.sh lines 192-195, 269);
-#   - Grid flags --threads T --shm 2048 (gate16_puregrid.sh line 195). The GPU-only
+#     OMP_PROC_BIND=close;
+#   - Grid flags --threads T --shm 2048. The GPU-only
 #     --accelerator-threads and --shm-mpi are gone, and so is --comms-overlap (Grid-CPU measured
 #     it 5-15% slower on one lq3 node). GRID_EXTRA_ARGS adds e.g. --dslash-asm (lq3 production's
 #     AVX-512 kernel; the job script passes it).
@@ -150,7 +148,7 @@ export TUNE_CG_TOL_DERIV=1e-11
 export TUNE_CG_TOL_ACTION=1e-12
 export TUNE_CG_TOL_STRANGE=1e-9
 
-# ---- 7. MG geometry check (mode 1's forces48_lq.sh section 6) -------------------------------------
+# ---- 7. MG geometry check --------------------------------------------------------------------------
 # The multigrid's levels are the lattice / GRID_MG_BLOCK (driver default 4.4.4.4) and that /
 # GRID_MG_BLOCK2 (default 2.3.3.3). On every level each rank's extent must be whole, divisible by
 # the fp32 SIMD layout 1.2.2.2 in y, z, t (AVX-512 and the GPU build alike), and the red-black half
@@ -179,7 +177,7 @@ if [ -n "${HASEN_GRID_MG_RUNGS:-}" ]; then
   done
 fi
 
-# ---- 8. Threads and Grid flags (lq3: gate16_puregrid.sh section 8, cpu branch) ---------------------
+# ---- 8. Threads and Grid flags ----------------------------------------------------------------------
 export OMP_NUM_THREADS=$CPT OMP_PLACES=cores OMP_PROC_BIND=close
 GRID_ARGS=(--grid "$LATT" --mpi "$G_MPI" --threads "$CPT" --shm 2048)
 read -r -a GRID_EXTRA_WORDS <<< "${GRID_EXTRA_ARGS:-}"
@@ -193,7 +191,7 @@ mkdir "$RUN_DIR" || die "cannot create $RUN_DIR"
 LOG=$RUN_DIR/hmc.log
 
 # ---- 10. Binding: srun places each rank on CPT cores; memory first-touch local -----------------------
-# On lq3 (job 1363667) ranks 0-3 got cores 0-15, 32-47, 16-31, 48-63: two per socket.
+# On lq3 ranks 0-3 got cores 0-15, 32-47, 16-31, 48-63: two per socket.
 # srun does not inherit the job's --cpus-per-task (Slurm >= 22.05), so it is passed again.
 SRUN=(srun --mpi=pmix --nodes=1 --ntasks="$NTASKS" --cpus-per-task="$CPT" --cpu-bind=cores --chdir="$RUN_DIR")
 PROBE='echo "cpus=$(taskset -cp $$ | cut -d: -f2 | tr -d " ") $(numactl --show 2>/dev/null | grep -E "^(nodebind|membind)" | tr "\n" " ")"'

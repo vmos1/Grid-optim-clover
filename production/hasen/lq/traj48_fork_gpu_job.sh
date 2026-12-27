@@ -12,9 +12,9 @@
 #SBATCH --time=02:30:00
 #SBATCH --output=/lustre2/nplqcd/vayyar/grid_qcd/logs/traj48_fork_gpu_%j.log
 #
-# The 48^3 gate of the fork's lq2 release against Perlmutter's job 63251579
-# (inputs/perlmutter_ref/fork-6403988e/gate48_63251579_hmc.log): 4 lq2 nodes, 16 A100, one rank
-# each, --mpi 1.2.2.4 (traj48_puregrid_lq.sh). One trajectory from cfg_2000, seed 300, the
+# The 48^3 gate of the fork's lq2 release against a Perlmutter GPU run of the same settings (the
+# reference): 4 lq2 nodes, 16 A100, one rank each, --mpi 1.2.2.4 (traj48_puregrid_lq.sh). One
+# trajectory from cfg_2000, seed 300, the
 # baseline ladder; routes and speed-ups are the launcher's defaults, which are the reference's.
 # Two cases, one after the other, each a fresh start from cfg_2000 with the same seed:
 #   A  --device-mem 16000  Perlmutter's setting: physics against the reference, and the timing

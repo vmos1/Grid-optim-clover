@@ -7,8 +7,8 @@
 # The lq twin of ../perlmutter/traj48_puregrid.sh with its baseline profile (LADDER_PROFILE=baseG,
 # its default): physics, ladder, integrator, tolerances, strange bounds check, solver routes,
 # speed-up switches and Grid flags are that launcher's, value for value (its sections 5-9). The
-# machine layer is grid-lqcd-workflow's traj48_lq.sh (mode 1, release m10_gpu): machines/lq.sh
-# (gompi OpenMPI + UCX), srun --mpi=pmix with --cpu-bind=none, select_gpu binding each rank to its
+# machine layer is lq's own: machines/lq.sh (gompi OpenMPI + UCX), srun --mpi=pmix with
+# --cpu-bind=none, select_gpu binding each rank to its
 # GPU and that GPU's NUMA domain (read from sysfs), an nvidia-smi memory sampler. A gauge + RNG
 # checkpoint is written after every trajectory; RESUME_FROM continues the chain of an earlier run
 # of THIS launcher.
@@ -22,11 +22,10 @@
 #                    continue its chain from its last complete checkpoint
 #   MPI_GEOM         default 1.2.2.4; the product must equal the job's ranks
 #   TIMEOUT_MIN      default 210
-#   DEVICE_MEM_MB    default 32000, lq2 production (80 GB A100s; user decision 2026-12-17).
-#                    Perlmutter's 40 GB cards run 16000 (the reference job 63251579): pass
-#                    DEVICE_MEM_MB=16000 for a run timed like for like against Perlmutter. The
-#                    cache size changes no arithmetic (mode 1, job 1365355: 8000 / 16000 / 32000
-#                    gave bit-identical dH, plaquettes and force lines).
+#   DEVICE_MEM_MB    default 32000, lq2 production (80 GB A100s). Perlmutter's 40 GB cards run
+#                    16000: pass DEVICE_MEM_MB=16000 for a run timed like for like against
+#                    Perlmutter. The cache size changes no arithmetic (8000 / 16000 / 32000 gave
+#                    bit-identical dH, plaquettes and force lines).
 #   GPU_MON_MS       default 2000: nvidia-smi memory sampler on local rank 0 of each node (0 = off)
 #   GRID_EXTRA_ARGS  appended verbatim to the Grid flags, recorded in GRID_FLAGS
 #   HASEN_GRID_*, GRID_MG_*  pass through (recorded in the ENV line), as on Perlmutter

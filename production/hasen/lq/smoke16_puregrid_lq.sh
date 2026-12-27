@@ -7,10 +7,10 @@
 #
 # The lq twin of ../perlmutter/smoke16_puregrid.sh: physics, ladder, integrator, seed,
 # tolerances, default speed-ups and Grid flags are that launcher's, value for value (its sections
-# 3-7). Only the machine layer differs, as in grid-lqcd-workflow's gate16_puregrid.sh (mode 1,
-# release m10_gpu): machines/lq.sh (gompi OpenMPI + UCX, not Cray MPICH), srun --mpi=pmix with
-# --cpu-bind=none, and a select_gpu wrapper that binds each rank to its GPU and to that GPU's NUMA
-# domain as read from sysfs (--gpu-bind and --cpu-bind=cores are Perlmutter's recipe, not lq's).
+# 3-7). Only the machine layer differs: machines/lq.sh (gompi OpenMPI + UCX, not Cray MPICH),
+# srun --mpi=pmix with --cpu-bind=none, and a select_gpu wrapper that binds each rank to its GPU
+# and to that GPU's NUMA domain as read from sysfs (--gpu-bind and --cpu-bind=cores are
+# Perlmutter's recipe, not lq's).
 #
 # Usage (inside a job; one line):
 #   BIN=<binary> RUN=<name> bash smoke16_puregrid_lq.sh

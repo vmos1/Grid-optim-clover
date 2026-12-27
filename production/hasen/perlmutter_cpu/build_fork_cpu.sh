@@ -32,9 +32,8 @@ source "${REPO}/workflow/paths.sh"          # TREE (= REPO) and defaults
 [[ -d "${WS}/installs" && -d "${WS}/lime-install" ]] ||
   { echo "ERROR: WS=${WS} is not the workspace root (no installs/ or lime-install/)" >&2; exit 1; }
 
-# 7a1cdf7b = v6.1 + two CPU compile fixes, same values on GPU: MultiRHSBlockCGLinalg.h (BLAS
-# constants in the field's scalar type) and WilsonCloverHelpers.h (modes of the fused kernels
-# defined in every build). v6.1 alone does not compile on CPU.
+# 7a1cdf7b = v6.1 + the CPU compile fix in MultiRHSBlockCGLinalg.h (BLAS constants in the field's
+# scalar type; same values on GPU; v6.1 alone does not compile on CPU).
 GRID_REF=${GRID_REF:-7a1cdf7b}
 GRID_SHA=$(git -C "${TREE}" rev-parse --short=8 "${GRID_REF}^{commit}")
 RELEASE=fork-${GRID_SHA}_cpu

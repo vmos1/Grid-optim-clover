@@ -12,9 +12,9 @@
 #SBATCH --time=00:30:00
 #SBATCH --output=/lustre2/nplqcd/vayyar/grid_qcd/logs/gate16_fork_gpu_%j.log
 #
-# The 16^3 gate of the fork's lq2 release against Perlmutter's job 63251396
-# (inputs/perlmutter_ref/fork-6403988e/fb16_63251396_hmc.log): one whole lq2 node, 4 ranks, one
-# per A100, srun --mpi=pmix (smoke16_puregrid_lq.sh). Every setting below is that log's ENV line:
+# The 16^3 gate of the fork's lq2 release against a Perlmutter GPU run of the same settings (the
+# reference): one whole lq2 node, 4 ranks, one per A100, srun --mpi=pmix
+# (smoke16_puregrid_lq.sh). Every setting below is the reference's ENV line:
 # 2 trajectories, seed 200, --mpi 1.1.2.2, Grid MG on rungs 0,1 and their heatbaths,
 # GRID_MG_BLOCK2=2.2.1.3, and the ten HASEN_GRID_* speed-ups (seven are the launcher's defaults;
 # SHARE_OP_FIELDS, RELIABLE_CG and FUSED_OUTER were set by the reference job, so they are set

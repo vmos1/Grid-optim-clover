@@ -10,9 +10,6 @@
 # wrappers in production/hasen/lq/, and by the run launchers (ENV_SCRIPT), at build time and
 # on compute nodes.
 #
-# Both parts are grid-lqcd-workflow's machines/lq.sh (branch lq-port), which built and ran
-# mode 1 (m10_gpu, m10_cpu).
-#
 # GPU notes.
 # One CUDA only: the cuda/12.2.1 module that ucx_cuda loads.
 # MPFR and GMP: complete in /usr (EL8 packages); Grid's configure finds them with no flag.
@@ -21,7 +18,7 @@
 # MPI: gompi/2023a's OpenMPI 4.1.5, built --with-cuda=internal; UCX carries GPU buffers.
 #   Launch with srun --mpi=pmix (mpirun is 8x slower on lq). gompi gives Grid a node
 #   communicator of size 1, so every halo goes through MPI; measured harmless at one rank per
-#   GPU (mode 1, 48^3: MD +1.0% against Perlmutter).
+#   GPU (48^3: MD +1.0% against Perlmutter).
 #
 # CPU notes. The toolchain of the lq3 reference Grid build (/lustre2/nplqcd/Grid-CPU): gcc 15.3
 #   from the EL9 spack tree (environment gcc-15-toolset); GMP, MPFR and FFTW from the same spack

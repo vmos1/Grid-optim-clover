@@ -7,8 +7,7 @@
 #
 # The CPU twin of build_fork_lq.sh (lq2). Reuses workflow/build_grid_fork.sh for prepare,
 # build and install, and workflow/build_driver_fork.sh for the driver (which links cuSOLVER
-# only for a CUDA library). Configure is lq3's own, the recipe of mode 1's lq3 release
-# m10_cpu (installs/prod/m10_cpu/PROVENANCE.txt): spack gcc 15.3, Grid-CPU's OpenMPI 4.1.8,
+# only for a CUDA library). Configure is lq3's own: spack gcc 15.3, Grid-CPU's OpenMPI 4.1.8,
 # GMP/MPFR/FFTW from spack, --enable-simd=AVX512 --enable-shm=shmopen, -march=znver5.
 # No HDF5 (the driver does not use it).
 #

@@ -12,31 +12,28 @@
 #SBATCH --output=/lustre2/nplqcd/vayyar/grid_qcd/logs/traj48_fork_cpu_%j.log
 #
 # The 48^3 gate of the fork's lq3 (CPU) release: one trajectory from cfg_2000, seed 300, the
-# baseline ladder, as Perlmutter's job 63251579 (inputs/perlmutter_ref/fork-6403988e/
-# gate48_63251579_hmc.log). The CPU twin of traj48_fork_gpu_job.sh, through
-# traj48_puregrid_lq3.sh, in lq3's production layout (machines/lq.md "Launching on lq3 (CPU)";
-# mode 1's traj48_m10_cpu_job.sh): 6 nodes x 8 ranks x 8 cores, --mpi 3.2.2.4 (48 ranks, local
-# 16.24.24.24; Perlmutter ran 1.2.2.4 on 16 GPUs), --threads 8 --shm 2048.
+# baseline ladder, against a Perlmutter GPU run of the same settings (the reference). The CPU twin
+# of traj48_fork_gpu_job.sh, through traj48_puregrid_lq3.sh, in lq3's production layout: 6 nodes x
+# 8 ranks x 8 cores, --mpi 3.2.2.4 (48 ranks, local 16.24.24.24; Perlmutter ran 1.2.2.4 on 16
+# GPUs), --threads 8 --shm 2048.
 #
 # One case. ROUTES picks the solver settings (both keep the physics; dH agrees to solver
 # tolerance):
-#   lq3 (default)  lq3 production, as mode 1's m10_cpu speed reference (job 1374756, trajectories
-#                  2011-2012: 5,374 / 5,331 s each on 6 nodes): --dslash-asm (AVX-512 kernel),
+#   lq3 (default)  lq3 production: --dslash-asm (AVX-512 kernel),
 #                  rung PF3 on the shared multigrid (HASEN_GRID_MG_RUNGS=0,1,2,3, no mixed-
 #                  precision CG rung), and lq3's CPU multigrid blocks GRID_MG_BLOCK=4.6.6.4
 #                  GRID_MG_BLOCK2=2.2.2.3 GRID_MG_SUBSPACE_MAXITER=20 instead of the driver's
 #                  GPU-tuned 4.4.4.4 / 2.3.3.3 / 30 that Perlmutter ran. Heatbath routes stay
 #                  Perlmutter's (multigrid 0,1, mixed-precision CG 2,3). The blocks change
-#                  solver iterations, not physics beyond solver tolerance. Timed like for like
-#                  against m10_cpu.
+#                  solver iterations, not physics beyond solver tolerance.
 #   perlmutter     the launcher's defaults = Perlmutter's routes and multigrid tunables
 #                  (multigrid 0,1,2, mixed-precision CG 3, blocks 4.4.4.4 / 2.3.3.3, plain
 #                  kernel): the closest run to the reference; expect it slower than lq3.
 # Routes and the ten HASEN_GRID_* speed-ups are otherwise the launcher's defaults, which are the
 # reference's.
-# Time: m10_cpu's cycle was ~5,400 s (90 min) per trajectory, plus reading the 6.1 GB start and
-# writing a 7.2 GB checkpoint (~1-2 min each on Lustre) and the binding probe. This is the fork's
-# first CPU run, so TIMEOUT_MIN=180 (2x the m10_cpu cycle) and the job 3.5 h.
+# Time: up to ~5,400 s (90 min) per trajectory, plus reading the 6.1 GB start and writing a
+# 7.2 GB checkpoint (~1-2 min each on Lustre) and the binding probe. TIMEOUT_MIN=180 is twice
+# that, the job 3.5 h.
 # Optional: BIN (default the dev release), TAG (suffix for the run name), ROUTES (lq3 | perlmutter),
 # TREE_DIR (default the lq3 worktree).
 set -uo pipefail
@@ -53,10 +50,9 @@ NTRAJ=${NTRAJ:-1}
 TMIN=${TMIN:-180}
 NAME=${NAME:-lq3_gate48_fork${TAG}}
 # SETUP: baseline (default, the baseline ladder) or w170l12 (the 48^3 production setup: ladder
-# -0.2416, -0.2400, -0.2320, -0.1700 / tail +0.1000, light+strange 12 / tail 24 / gauge 48, as
-# Perlmutter's W170L12 runs of the same tag). w170l12 keeps
-# the candidate's solver crossover (multigrid on rungs 0-2, below -0.226; mixed-precision CG on
-# rung 3), i.e. the launcher's routes, with lq3's CPU multigrid blocks and --dslash-asm.
+# -0.2416, -0.2400, -0.2320, -0.1700 / tail +0.1000, light+strange 12 / tail 24 / gauge 48).
+# w170l12 keeps the launcher's routes (multigrid on rungs 0-2, below -0.226; mixed-precision CG
+# on rung 3), with lq3's CPU multigrid blocks and --dslash-asm.
 # Other layouts: override on the sbatch line, e.g. 4 nodes as
 #   sbatch --nodes=4 --ntasks-per-node=12 --cpus-per-task=5 ...  (still --mpi 3.2.2.4, 48 ranks)
 SETUP=${SETUP:-baseline}

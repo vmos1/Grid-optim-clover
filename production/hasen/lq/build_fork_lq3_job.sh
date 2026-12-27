@@ -22,7 +22,7 @@ TREE_DIR=${TREE_DIR:-${WS}/builds/worktrees/fork-lq3-v6}
 SCRIPT=${TREE_DIR}/production/hasen/lq/build_fork_lq3.sh
 
 echo "=== job ${SLURM_JOB_ID} on $(hostname), $(date), tree ${TREE_DIR}"
-# Guard: the node must give the toolchain mode 1's m10_cpu was built with. Stop in seconds if not.
+# Guard: the node must give the expected toolchain. Stop in seconds if not.
 LQ_TARGET=cpu WS=${WS} source "${TREE_DIR}/machines/lq.sh"
 echo "mpicxx: $(command -v mpicxx) ($(mpicxx --version | head -1))"
 echo "GMP=${GMP} MPFR=${MPFR} FFTW=${FFTW}"

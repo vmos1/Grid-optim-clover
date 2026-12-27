@@ -11,19 +11,17 @@
 #SBATCH --time=01:00:00
 #SBATCH --output=/lustre2/nplqcd/vayyar/grid_qcd/logs/gate16_fork_cpu_%j.log
 #
-# The 16^3 gate of the fork's lq3 (CPU) release against Perlmutter's job 63251396
-# (inputs/perlmutter_ref/fork-6403988e/fb16_63251396_hmc.log): one whole lq3 node (EPYC 9355,
-# 64 cores), 4 ranks x 16 cores with 16 OpenMP threads, srun --mpi=pmix --cpu-bind=cores
-# (smoke16_puregrid_lq3.sh). The CPU twin of gate16_fork_gpu_job.sh; the layout is mode 1's
-# proven lq3 16^3 layout (grid-lqcd-workflow gate16_m10_cpu_job.sh; its multigrid case ran as job
-# 1363667, 57 s per trajectory). Every physics and solver setting is the reference's ENV line:
+# The 16^3 gate of the fork's lq3 (CPU) release against a Perlmutter GPU run of the same settings
+# (the reference): one whole lq3 node (EPYC 9355, 64 cores), 4 ranks x 16 cores with 16 OpenMP
+# threads, srun --mpi=pmix --cpu-bind=cores (smoke16_puregrid_lq3.sh). The CPU twin of
+# gate16_fork_gpu_job.sh. Every physics and solver setting is the reference's ENV line:
 # 2 trajectories, seed 200, --mpi 1.1.2.2 (the reference's split too), Grid MG on rungs 0,1 and
 # their heatbaths, GRID_MG_BLOCK2=2.2.1.3 (the reference's; lq3's 48^3 CPU blocks 4.6.6.4 /
 # 2.2.2.3 do not divide 16 and are not used here), and the ten HASEN_GRID_* speed-ups (seven are
 # the launcher's defaults; SHARE_OP_FIELDS, RELIABLE_CG and FUSED_OUTER were set by the reference
 # job, so they are set here).
 # Machine-side difference: Grid runs --threads 16 --shm 2048 plus --dslash-asm (lq3 production's
-# AVX-512 Wilson kernel, machines/lq.md), so the gate exercises the kernel production runs; it
+# AVX-512 Wilson kernel), so the gate exercises the kernel production runs; it
 # changes rounding only. Pass GRID_EXTRA_ARGS= (empty) at submission for the plain kernel.
 # QOS normal (1 day, no per-job caps); lq3 nodes are exclusive, --mem=0 gives the whole node.
 # Two trajectory cases and the standalone tests:

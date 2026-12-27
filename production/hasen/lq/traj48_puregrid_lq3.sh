@@ -8,21 +8,19 @@
 # The lq3 (CPU) twin of traj48_puregrid_lq.sh (lq2) and so of ../perlmutter/traj48_puregrid.sh with
 # its baseline profile (LADDER_PROFILE=baseG): physics, ladder, integrator, tolerances, strange
 # bounds check, default solver routes, speed-up switches, ENV line and summary are those
-# launchers', value for value. Only the machine layer differs, and it is mode 1's proven lq3 recipe
-# (grid-lqcd-workflow 5_studies/hasenbusch_tune/lq/traj48_lq.sh, LQ_TARGET=cpu, with
-# traj48_m10_cpu_job.sh; trajectories 2011-2012 of job 1374756, 5,374 / 5,331 s each):
+# launchers', value for value. Only the machine layer differs:
 #   - machines/lq.sh with LQ_TARGET=cpu (EL9 only: spack gcc 15.3, Grid-CPU's OpenMPI 4.1.8 at
 #     /lustre2/nplqcd/install/openmpi-4.1.8-ucx-gcc15, OMPI_MCA_pml/osc=ucx,
 #     UCX_NET_DEVICES=mlx5_0:1; srun hands these to every rank on every node, no mpirun -x);
 #   - srun --mpi=pmix --nodes=N --ntasks-per-node=R --cpus-per-task=T --cpu-bind=cores,
-#     OMP_NUM_THREADS=T OMP_PLACES=cores OMP_PROC_BIND=close (traj48_lq.sh lines 222, 320);
-#   - Grid flags --threads T --shm 2048 (traj48_lq.sh line 223); no --accelerator-threads,
+#     OMP_NUM_THREADS=T OMP_PLACES=cores OMP_PROC_BIND=close;
+#   - Grid flags --threads T --shm 2048; no --accelerator-threads,
 #     --shm-mpi, --comms-overlap or --device-mem. GRID_EXTRA_ARGS adds e.g. --dslash-asm.
 # Nothing GPU-side: no nvidia-smi, select_gpu wrapper, CUDA_* variables or GPU memory sampler.
 # lq3's speed settings (--dslash-asm, rung PF3 on the multigrid, the CPU multigrid blocks
-# GRID_MG_BLOCK=4.6.6.4 GRID_MG_BLOCK2=2.2.2.3 GRID_MG_SUBSPACE_MAXITER=20; machines/lq.md
-# "Launching on lq3 (CPU)") are NOT defaults here, as in mode 1: the job script passes them
-# (traj48_fork_cpu_job.sh), so this launcher alone runs exactly Perlmutter's routes.
+# GRID_MG_BLOCK=4.6.6.4 GRID_MG_BLOCK2=2.2.2.3 GRID_MG_SUBSPACE_MAXITER=20) are NOT defaults
+# here: the job script passes them (traj48_fork_cpu_job.sh), so this launcher alone
+# runs exactly Perlmutter's routes.
 # A gauge + RNG checkpoint is written after every trajectory; RESUME_FROM continues the chain of an
 # earlier run of THIS launcher.
 #
@@ -35,7 +33,7 @@
 #                    continue its chain from its last complete checkpoint
 #   MPI_GEOM         default 3.2.2.4; the product must equal the job's ranks. With the multigrid
 #                    on, its levels must fit the decomposition (checked below; with the default
-#                    blocks 16, 24 or 48 ranks, never 32 or 64: job 1364148)
+#                    blocks 16, 24 or 48 ranks, never 32 or 64)
 #   TIMEOUT_MIN      default 210
 #   DIAG_RAT_LO, DIAG_RAT_HI, DIAG_RAT_DEGREE  the strange approximation's interval and action
 #                    degree, defaults 7e-4, 32, 15
@@ -268,11 +266,12 @@ while read -r v; do
 done < <(compgen -e | grep '^HASEN_GRID_' | grep -v -x -E 'HASEN_GRID_(MG_RUNGS|MG_HEATBATH_RUNGS|MIXED_CG_RUNGS|MIXED_CG_HEATBATH_RUNGS)')
 GRID_MG_ENV=$(compgen -e | grep -E '^(GRID_MG_|HASEN_GRID_FUSED)' | while read -r v; do printf '%s=%s ' "$v" "${!v}"; done)
 
-# ---- 8. MG geometry check (mode 1's forces48_lq.sh section 6; traj48_lq.sh lacked it) ------------
+# ---- 8. MG geometry check --------------------------------------------------------------------------
 # The multigrid's levels are the lattice / GRID_MG_BLOCK (driver default 4.4.4.4) and that /
 # GRID_MG_BLOCK2 (default 2.3.3.3). On every level each rank's extent must be whole, divisible by
 # the fp32 SIMD layout 1.2.2.2 in y, z, t, and the red-black half of x must split evenly over the
-# x ranks. Job 1364148 (--mpi 2.2.2.4) died after 12 min in Cartesian_red_black.h without it.
+# x ranks. Without this check a bad split (--mpi 2.2.2.4) dies only after 12 min, in
+# Cartesian_red_black.h.
 # With lq3's CPU blocks 4.6.6.4 / 2.2.2.3 the levels are 12.8.8.24 and 6.4.4.8: 3.2.2.4 and
 # 1.2.2.4 pass.
 if [ -n "${HASEN_GRID_MG_RUNGS:-}" ]; then
@@ -293,13 +292,13 @@ if [ -n "${HASEN_GRID_MG_RUNGS:-}" ]; then
       [ $(( g % P[d] )) -eq 0 ] || die "MG geometry: dim $d level-$lvl extent $g not divisible by $G_MPI's ${P[$d]} ranks"
       [ $(( (g / P[d]) % S[d] )) -eq 0 ] || die "MG geometry: dim $d level-$lvl local extent $(( g / P[d] )) not divisible by the fp32 SIMD layout ${S[$d]} (change MPI_GEOM)"
       if [ "$d" = 0 ]; then
-        { [ $(( g % 2 )) -eq 0 ] && [ $(( (g / 2) % P[0] )) -eq 0 ]; } || die "MG geometry: x level-$lvl extent $g: its red-black half does not split over ${P[0]} x ranks (job 1364148)"
+        { [ $(( g % 2 )) -eq 0 ] && [ $(( (g / 2) % P[0] )) -eq 0 ]; } || die "MG geometry: x level-$lvl extent $g: its red-black half does not split over ${P[0]} x ranks"
       fi
     done
   done
 fi
 
-# ---- 9. Threads and Grid flags (lq3: traj48_lq.sh section 8, cpu branch) -------------------------
+# ---- 9. Threads and Grid flags --------------------------------------------------------------------
 read -r -a EXTRA <<< "${GRID_EXTRA_ARGS:-}"
 export OMP_NUM_THREADS=$CPT OMP_PLACES=cores OMP_PROC_BIND=close
 GRID_ARGS=(--grid "$LATT" --mpi "$G_MPI" --threads "$CPT" --shm 2048 "${EXTRA[@]}")
@@ -363,7 +362,7 @@ fi
 export CKPT_DIR=$RUN_DIR/ckpt CKPT_INTERVAL=1
 
 # ---- 12. Binding and the srun step --------------------------------------------------------------
-# srun binds each rank to CPT cores (traj48_lq.sh line 320); memory is first-touch local.
+# srun binds each rank to CPT cores; memory is first-touch local.
 # srun does not inherit the job's --cpus-per-task (Slurm >= 22.05), so it is passed again.
 SRUN=(srun --mpi=pmix --nodes="$NODES" --ntasks="$NTASKS" --ntasks-per-node="$PER_NODE" --cpus-per-task="$CPT" --cpu-bind=cores --chdir="$RUN_DIR")
 PROBE='echo "host=$(hostname -s) cpus=$(taskset -cp $$ | cut -d: -f2 | tr -d " ") $(numactl --show 2>/dev/null | grep -E "^(nodebind|membind)" | tr "\n" " ")"'
