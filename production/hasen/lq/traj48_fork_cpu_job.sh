@@ -30,7 +30,7 @@
 #                  (multigrid 0,1,2, mixed-precision CG 3, blocks 4.4.4.4 / 2.3.3.3, plain
 #                  kernel): the closest run to the reference; expect it slower than lq3.
 # Routes and the ten HASEN_GRID_* speed-ups are otherwise the launcher's defaults, which are the
-# reference's.
+# reference's. MG and DENSE (below) pick the multigrid's other settings, for either ROUTES.
 # Time: up to ~5,400 s (90 min) per trajectory, plus reading the 6.1 GB start and writing a
 # 7.2 GB checkpoint (~1-2 min each on Lustre) and the binding probe. TIMEOUT_MIN=180 is twice
 # that, the job 3.5 h.
@@ -38,9 +38,9 @@
 # TREE_DIR (default the lq3 worktree).
 set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
-TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v6}
+TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v62}
 LAUNCH=$TREE_DIR/production/hasen/lq/traj48_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-f44a76fb_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/dev/fork-cdc42b48_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 ROUTES=${ROUTES:-lq3}
 # NTRAJ (default 1), TMIN (launcher timeout in minutes, default 180; keep it under --time) and
@@ -63,6 +63,15 @@ SETUP=${SETUP:-baseline}
 #                     ConjugateGradientMultiShiftMixedPrec. Continues a chain started with it, and
 #                     compares two binaries at equal settings.
 STRANGE=${STRANGE:-single}
+# MG: the multigrid's faster settings. Same tolerances in all three.
+#   all (default)  every one, as on the GPU nodes.
+#   noeo           without the level-1 even-odd solve and the 16-bit matrix and basis.
+#   off            the driver's defaults.
+MG=${MG:-all}
+# DENSE: 0 (default) the multigrid's coarsest level by GCR on every rung. 1 the driver's default,
+# an exact dense solve on the two lightest rungs, whose matrix inversion runs at every multigrid
+# build and refresh. Changes solver iterations, not the physics beyond solver tolerance.
+DENSE=${DENSE:-0}
 # FROM: run dir of an earlier run of this file to continue from its last complete checkpoint
 # (the launcher's RESUME_FROM; same SETUP and the same 48 ranks; the seed is then ignored, both
 # RNGs come from the checkpoint). Default: a fresh start from cfg_2000.
@@ -80,12 +89,13 @@ if [ -n "$FROM_RUN" ]; then
 fi
 
 echo "=== job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}, $(date), BIN=${BIN} ROUTES=${ROUTES} LAUNCH=${LAUNCH}"
+echo "SETUP=${SETUP} STRANGE=${STRANGE} MG=${MG} DENSE=${DENSE} NTRAJ=${NTRAJ} NAME=${NAME}"
 lscpu | grep -E "^(Model name|Socket|Core|NUMA node)"
 
 # No route, speed-up or MG knob may leak from the submitting shell into the case.
 while read -r v; do
   unset "$v"
-done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|RESUME_FROM$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$|RAT_DEGREE_MD$)' || true)
+done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|LADDER_PROFILE$|MG_SWITCHES$|MPI_GEOM$|HMC_SEED_OFFSET$|N_TRAJ$|RESUME_FROM$|DEVICE_MEM_MB$|TIMEOUT_MIN$|RUN$|GRID_EXTRA_ARGS$|RAT_DEGREE_MD$)' || true)
 
 case $ROUTES in
   lq3)        CASE_ENV=(GRID_EXTRA_ARGS=--dslash-asm HASEN_GRID_MG_RUNGS=0,1,2,3 HASEN_GRID_MIXED_CG_RUNGS=
@@ -109,6 +119,17 @@ case $STRANGE in
   single) ;;
   deg20)  CASE_ENV+=(DIAG_RAT_HI=35.0 DIAG_RAT_DEGREE=20 RAT_DEGREE_MD=20 HASEN_GRID_STRANGE_SINGLE_SHIFTS=0) ;;
   *)      echo "unknown STRANGE '$STRANGE' (single deg20)"; exit 2 ;;
+esac
+case $DENSE in
+  0) CASE_ENV+=(HASEN_GRID_MG_DENSE_RUNGS= HASEN_GRID_MG_DENSE_HEATBATH_RUNGS=) ;;
+  1) [ "$MG" = off ] || { echo "DENSE=1 needs MG=off"; exit 2; } ;;
+  *) echo "DENSE must be 0 or 1, got '$DENSE'"; exit 2 ;;
+esac
+case $MG in
+  all)  CASE_ENV+=(MG_SWITCHES=on) ;;
+  noeo) CASE_ENV+=(MG_SWITCHES=on GRID_MG_COARSE_EO=0 GRID_MG_COARSE_HALF=0 GRID_MG_HALF_BASIS=0) ;;
+  off)  CASE_ENV+=(MG_SWITCHES=off) ;;
+  *)    echo "unknown MG '$MG' (all noeo off)"; exit 2 ;;
 esac
 
 echo

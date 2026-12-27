@@ -51,14 +51,28 @@ cpu)
     if ! grep -q '^VERSION_ID="9' /etc/os-release 2>/dev/null; then
         _lq_err="LQ_TARGET=cpu needs an EL9 lq3 node; $(hostname) runs $(. /etc/os-release && echo "${PRETTY_NAME}")"
     else
+        _lq_spack_ok=0
         source /srv/software/el9/spack/v1.2.2/setup-env.sh &&
             spack env activate gcc-15-toolset &&
             spack load gcc@15 &&
-            spack load fftw || _lq_err="spack gcc-15-toolset setup failed"
-        if [ -z "${_lq_err}" ]; then
+            spack load fftw && _lq_spack_ok=1
+        if [ "${_lq_spack_ok}" = 1 ]; then
             export GMP=$(spack find --paths gmp | awk '/^gmp/ {print $2}')
             export MPFR=$(spack find --paths mpfr | awk '/^mpfr/ {print $2}')
             export FFTW=$(spack find --paths fftw | awk '/^fftw/ {print $2}')
+        else
+            # spack needs to write lock files and stops where /srv/software is mounted read-only.
+            # The same installs by prefix: what the commands above resolve to.
+            echo "machines/lq.sh: spack setup failed; using the pinned gcc-15-toolset prefixes" >&2
+            _lq_opt=/srv/software/el9/spack/v1.2.2/opt/spack
+            export GMP=${_lq_opt}/linux-x86_64_v2/gmp-6.3.0-zn7we4q36r7pqwa6kf3hylvbpijgar7l
+            export MPFR=${_lq_opt}/linux-x86_64_v2/mpfr-4.2.2-zsnt37g7yhpbgn5tnt2ykh3rgqlc3bym
+            export FFTW=${_lq_opt}/linux-x86_64_v4/fftw-3.3.11-wj2fe6fse2owp4hkaufqkwm73vdli3wf
+            export PATH=${_lq_opt}/linux-x86_64_v2/gcc-15.3.0-vynncjmolgfaigr7vwappef6mvei5osz/bin:${PATH}
+            unset _lq_opt
+        fi
+        unset _lq_spack_ok
+        if [ -z "${_lq_err}" ]; then
             { [ -d "${GMP}/lib" ] && [ -d "${MPFR}/lib" ] && [ -d "${FFTW}/lib" ]; } ||
                 _lq_err="spack gmp/mpfr/fftw not found (GMP='${GMP}' MPFR='${MPFR}' FFTW='${FFTW}')"
             export LQ_CPU_MPI_ROOT=/lustre2/nplqcd/install/openmpi-4.1.8-ucx-gcc15
