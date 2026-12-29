@@ -266,6 +266,10 @@ done
 # its rules for the rung lists: the even-odd coarsest level on the rungs within 0.005 of the
 # hierarchy's mass, in place of the dense level; the stronger fine smoother on the rungs above it by
 # at most 0.025. They change the path of a multigrid solve, never its tolerance.
+# Three of the GPU nodes' settings are off here: the level-1 even-odd solve (GRID_MG_COARSE_EO) and
+# the 16-bit level-1 matrix and basis (GRID_MG_COARSE_HALF, GRID_MG_HALF_BASIS). Their kernels are
+# not vectorised for a CPU: without the three a light solve takes 23% less time on these nodes, at
+# 48^3x96 and at 72^3x144, and 15% less than with the driver's defaults. The caller can set them to 1.
 # GRID_INNER_PRODUCT_LANES is left out: it selects a GPU kernel and does nothing here.
 mg_rungs_near() {  # rungs of HASEN_GRID_MG_RUNGS whose mass is above the lowest one's by <= $1; $2 = 1 with that one
   awk -v ladder="$HASEN_LADDER" -v rungs="$HASEN_GRID_MG_RUNGS" -v width="$1" -v self="$2" 'BEGIN {
@@ -284,8 +288,8 @@ if [ -n "${HASEN_GRID_MG_RUNGS:-}" ]; then
   fi
 fi
 if [ "$MG_ON" = on ]; then
-  for kv in GRID_MG_GCR_REDUCE=fused GRID_MG_COARSE_EO=1 GRID_MG_COARSE2_CA=1 GRID_MG_COARSE_HALF=1 \
-            GRID_MG_HALF_BASIS=1 GRID_MG_OUTER_FP32=1 HASEN_GRID_REUSE_SOLUTION=1 \
+  for kv in GRID_MG_GCR_REDUCE=fused GRID_MG_COARSE_EO=0 GRID_MG_COARSE2_CA=1 GRID_MG_COARSE_HALF=0 \
+            GRID_MG_HALF_BASIS=0 GRID_MG_OUTER_FP32=1 HASEN_GRID_REUSE_SOLUTION=1 \
             HASEN_GRID_MG_COARSE2_EO_RUNGS="$(mg_rungs_near 0.005 1)" \
             HASEN_GRID_MG_SMOOTHER_FULL_RUNGS="$(mg_rungs_near 0.025 0)" \
             HASEN_GRID_MG_DENSE_RUNGS= HASEN_GRID_MG_DENSE_HEATBATH_RUNGS=; do

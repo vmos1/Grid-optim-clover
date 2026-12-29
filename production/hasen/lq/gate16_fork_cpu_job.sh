@@ -24,29 +24,31 @@
 # AVX-512 Wilson kernel), so the gate exercises the kernel production runs; it
 # changes rounding only. Pass GRID_EXTRA_ARGS= (empty) at submission for the plain kernel.
 # QOS normal (1 day, no per-job caps); lq3 nodes are exclusive, --mem=0 gives the whole node.
-# Trajectory cases (CASES, default all three) and standalone tests (TESTS, default all):
+# Trajectory cases (CASES, default all four) and standalone tests (TESTS, default all):
 #   mixed    the reference's settings: the strange force by ConjugateGradientMultiShiftMixedPrec.
 #   single   the same with HASEN_GRID_STRANGE_SINGLE_SHIFTS=1 (the 48^3 launcher's default):
 #            agrees with `mixed` to the strange force's solver tolerance, not to rounding.
 #   mg       single with the multigrid's faster settings (the 48^3 launcher's MG_SWITCHES=on):
 #            agrees with `single` to the light solves' tolerance, not to rounding.
+#   mgall    mg with the three settings the lq3 launchers leave off as well (the level-1 even-odd
+#            solve, the 16-bit level-1 matrix and basis): the GPU nodes' set. Agrees as mg.
 #   tests    test_multishift_single_shifts, test_cmunu_stencil, test_half_basis and
-#            test_grid_mg_odd from the release's bin/; NAME:mg runs NAME with the multigrid's
-#            faster settings. Off CUDA the barriers that keep the fused and the separate kernels
+#            test_grid_mg_odd from the release's bin/; NAME:mg runs NAME with mgall's
+#            settings. Off CUDA the barriers that keep the fused and the separate kernels
 #            bit-identical compile to nothing, so exact equality is reported (--require-exact 0,
 #            the STOUTSTAGE lines), not required.
 # CASES= or TESTS= (empty) skips that part.
 # The comparison runs afterwards on the login node (production/hasen/tools/compare_smoke_logs.py).
-# Optional: BIN (default the dev release), TAG (suffix for the run name), TREE_DIR (default the
+# Optional: BIN (default the production release), TAG (suffix for the run name), TREE_DIR (default the
 # lq3 worktree), GRID_EXTRA_ARGS (default --dslash-asm).
 set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
-TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v62}
+TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v63}
 LAUNCH=$TREE_DIR/production/hasen/lq/smoke16_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-cdc42b48_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/prod/fork-5a1cc172_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 EXTRA=${GRID_EXTRA_ARGS---dslash-asm}
-CASES=${CASES-mixed single mg}
+CASES=${CASES-mixed single mg mgall}
 TESTS=${TESTS-test_multishift_single_shifts test_cmunu_stencil test_half_basis test_grid_mg_odd test_grid_mg_odd:mg}
 
 echo "=== job ${SLURM_JOB_ID} on $(hostname), $(date), BIN=${BIN} LAUNCH=${LAUNCH} extra='${EXTRA}'"
@@ -61,10 +63,11 @@ done < <(compgen -e | grep -E '^(FORCES_|HASEN_|GRID_MG_|CUSTOM_|DIAG_|MPI_GEOM$
 
 # The multigrid's faster settings, those the 48^3 launcher turns on. 16^3 has two multigrid rungs:
 # the lighter one takes the even-odd coarsest level, and none needs the stronger smoother.
-MG_FAST=(GRID_MG_GCR_REDUCE=fused GRID_MG_COARSE_EO=1 GRID_MG_COARSE2_CA=1 GRID_MG_COARSE_HALF=1
-         GRID_MG_HALF_BASIS=1 GRID_MG_OUTER_FP32=1 HASEN_GRID_REUSE_SOLUTION=1
+MG_FAST=(GRID_MG_GCR_REDUCE=fused GRID_MG_COARSE_EO=0 GRID_MG_COARSE2_CA=1 GRID_MG_COARSE_HALF=0
+         GRID_MG_HALF_BASIS=0 GRID_MG_OUTER_FP32=1 HASEN_GRID_REUSE_SOLUTION=1
          HASEN_GRID_MG_COARSE2_EO_RUNGS=0 HASEN_GRID_MG_SMOOTHER_FULL_RUNGS=
          HASEN_GRID_MG_DENSE_RUNGS= HASEN_GRID_MG_DENSE_HEATBATH_RUNGS=)
+MG_ALL=("${MG_FAST[@]}" GRID_MG_COARSE_EO=1 GRID_MG_COARSE_HALF=1 GRID_MG_HALF_BASIS=1)  # the later value wins
 
 rc_all=0
 for case in $CASES; do
@@ -72,7 +75,8 @@ for case in $CASES; do
     mixed)  SS=0 FAST=() ;;
     single) SS=1 FAST=() ;;
     mg)     SS=1 FAST=("${MG_FAST[@]}") ;;
-    *)      echo "unknown case '$case' (mixed single mg)"; exit 2 ;;
+    mgall)  SS=1 FAST=("${MG_ALL[@]}") ;;
+    *)      echo "unknown case '$case' (mixed single mg mgall)"; exit 2 ;;
   esac
   t0=$SECONDS
   env WS="$ROOT" BIN="$BIN" RUN="lq3_gate16_fork${TAG}_${case}" N_TRAJ=2 HMC_SEED_OFFSET=200 MPI_GEOM=1.1.2.2 CASE_MIN=15 \
@@ -94,7 +98,7 @@ export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK} OMP_PLACES=cores OMP_PROC_BIND=clo
 for t in $TESTS; do
   name=${t%:mg}
   exe=$(dirname "$BIN")/$name
-  [ "$t" = "$name" ] && FAST=() || FAST=("${MG_FAST[@]}")
+  [ "$t" = "$name" ] && FAST=() || FAST=("${MG_ALL[@]}")
   [ -x "$exe" ] || { echo "TEST $t: not in the release, skipped"; rc_all=1; continue; }
   case $name in
     test_multishift_single_shifts) targs=(--cfg "$CFG" --require-exact 0) ;;

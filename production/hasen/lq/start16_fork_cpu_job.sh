@@ -31,9 +31,9 @@
 # this worktree), GRID_EXTRA_ARGS (default --dslash-asm).
 set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
-TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-l72}
+TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v63}
 LAUNCH=$TREE_DIR/production/hasen/lq/smoke16_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-41fcedfd_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/prod/fork-5a1cc172_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 EXTRA=${GRID_EXTRA_ARGS---dslash-asm}
 read -r -a CASE_LIST <<< "${CASES:-gate tepid hot}"

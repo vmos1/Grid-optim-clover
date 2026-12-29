@@ -34,13 +34,13 @@
 # Time: up to ~5,400 s (90 min) per trajectory, plus reading the 6.1 GB start and writing a
 # 7.2 GB checkpoint (~1-2 min each on Lustre) and the binding probe. TIMEOUT_MIN=180 is twice
 # that, the job 3.5 h.
-# Optional: BIN (default the dev release), TAG (suffix for the run name), ROUTES (lq3 | perlmutter),
+# Optional: BIN (default the production release), TAG (suffix for the run name), ROUTES (lq3 | perlmutter),
 # TREE_DIR (default the lq3 worktree).
 set -uo pipefail
 ROOT=/lustre2/nplqcd/vayyar/grid_qcd
-TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v62}
+TREE_DIR=${TREE_DIR:-$ROOT/builds/worktrees/fork-lq3-v63}
 LAUNCH=$TREE_DIR/production/hasen/lq/traj48_puregrid_lq3.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-cdc42b48_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/prod/fork-5a1cc172_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 ROUTES=${ROUTES:-lq3}
 # NTRAJ (default 1), TMIN (launcher timeout in minutes, default 180; keep it under --time) and
@@ -64,10 +64,11 @@ SETUP=${SETUP:-baseline}
 #                     compares two binaries at equal settings.
 STRANGE=${STRANGE:-single}
 # MG: the multigrid's faster settings. Same tolerances in all three.
-#   all (default)  every one, as on the GPU nodes.
-#   noeo           without the level-1 even-odd solve and the 16-bit matrix and basis.
-#   off            the driver's defaults.
-MG=${MG:-all}
+#   noeo (default)  the launcher's: without the level-1 even-odd solve and the 16-bit matrix and
+#                   basis, the fastest on these nodes.
+#   all             every one, as on the GPU nodes.
+#   off             the driver's defaults.
+MG=${MG:-noeo}
 # DENSE: 0 (default) the multigrid's coarsest level by GCR on every rung. 1 the driver's default,
 # an exact dense solve on the two lightest rungs, whose matrix inversion runs at every multigrid
 # build and refresh. Changes solver iterations, not the physics beyond solver tolerance.
@@ -126,10 +127,10 @@ case $DENSE in
   *) echo "DENSE must be 0 or 1, got '$DENSE'"; exit 2 ;;
 esac
 case $MG in
-  all)  CASE_ENV+=(MG_SWITCHES=on) ;;
   noeo) CASE_ENV+=(MG_SWITCHES=on GRID_MG_COARSE_EO=0 GRID_MG_COARSE_HALF=0 GRID_MG_HALF_BASIS=0) ;;
+  all)  CASE_ENV+=(MG_SWITCHES=on GRID_MG_COARSE_EO=1 GRID_MG_COARSE_HALF=1 GRID_MG_HALF_BASIS=1) ;;
   off)  CASE_ENV+=(MG_SWITCHES=off) ;;
-  *)    echo "unknown MG '$MG' (all noeo off)"; exit 2 ;;
+  *)    echo "unknown MG '$MG' (noeo all off)"; exit 2 ;;
 esac
 
 echo
