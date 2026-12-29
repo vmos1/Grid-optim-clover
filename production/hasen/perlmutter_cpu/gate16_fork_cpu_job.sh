@@ -36,7 +36,7 @@ set -uo pipefail
 TREE_DIR=${TREE_DIR:?set TREE_DIR to the repository or worktree that holds the launchers}
 ROOT=${WS:-$(dirname "$(dirname "$(git -C "$TREE_DIR" rev-parse --path-format=absolute --git-common-dir)")")}
 LAUNCH=$TREE_DIR/production/hasen/perlmutter_cpu/smoke16_puregrid_cpu.sh
-BIN=${BIN:-$ROOT/installs/dev/fork-7a1cdf7b_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
+BIN=${BIN:-$ROOT/installs/dev/fork-5a1cc172_cpu/bin/gen_qcd_hasenbusch_tune_compact_schur_fork}
 TAG=${TAG:-}
 EXTRA=${GRID_EXTRA_ARGS---dslash-unroll}
 CASES=${CASES-single mg}
